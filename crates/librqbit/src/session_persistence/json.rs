@@ -159,20 +159,17 @@ impl JsonSessionPersistenceStore {
 
         if write_torrent_file && !torrent_bytes.is_empty() {
             let torrent_bytes_file = self.torrent_bytes_filename(&torrent.info_hash());
-            match tokio::fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&torrent_bytes_file)
-                .await
-            {
-                Ok(mut f) => {
-                    if let Err(e) = f.write_all(&torrent_bytes).await {
-                        warn!(error=?e, file=?torrent_bytes_file, "error writing torrent bytes")
-                    }
+            // One blocking task, which runs to its end even if this future is dropped meanwhile (an
+            // add cut short): the file is whole or not there, never truncated or part-written, and
+            // it outlasts a crash or a power cut.
+            let file = torrent_bytes_file.clone();
+            match tokio::task::spawn_blocking(move || write_atomically(&file, &torrent_bytes)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    warn!(error=?e, file=?torrent_bytes_file, "error writing torrent bytes")
                 }
                 Err(e) => {
-                    warn!(error=?e, file=?torrent_bytes_file, "error opening torrent bytes file")
+                    warn!(error=?e, file=?torrent_bytes_file, "error writing torrent bytes")
                 }
             }
         }
@@ -332,4 +329,24 @@ impl SessionPersistenceStore for JsonSessionPersistenceStore {
     ) -> anyhow::Result<()> {
         self.update_db(id, torrent, false).await
     }
+}
+
+/// Writes `bytes` to `path` through a temp file beside it, synced and renamed into place: `path` is
+/// the old file or the new one, whole, whatever ends the process meanwhile.
+fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    let mut file = std::fs::File::create(&tmp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&tmp, path)?;
+    // The rename itself, kept: a directory can't be opened to sync it on Windows.
+    #[cfg(unix)]
+    if let Some(dir) = path.parent() {
+        std::fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
 }
