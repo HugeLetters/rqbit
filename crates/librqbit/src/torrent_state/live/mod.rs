@@ -202,6 +202,12 @@ pub struct TorrentStateLive {
 
     down_speed_estimator: SpeedEstimator,
     up_speed_estimator: SpeedEstimator,
+    /// Told each time `stats.fetched_bytes` or `stats.uploaded_bytes` grows: wakes the speed
+    /// sampler once it has stopped.
+    counters_moved: Arc<Notify>,
+    /// How many times the speed sampler has sampled.
+    #[cfg(test)]
+    pub(crate) speed_samples: AtomicU64,
     cancellation_token: CancellationToken,
 
     session_stats: Arc<SessionStats>,
@@ -214,6 +220,16 @@ pub struct TorrentStateLive {
         ChunkInfo,
     )>,
     ratelimits: Limits,
+}
+
+/// How often the speed sampler snapshots a torrent's counters while they may move.
+const SPEED_SAMPLED_EVERY: Duration = Duration::from_millis(100);
+
+impl Drop for TorrentStateLive {
+    fn drop(&mut self) {
+        // A sampler waiting for the counters to move finds the torrent gone and ends.
+        self.counters_moved.notify_one();
+    }
 }
 
 impl TorrentStateLive {
@@ -294,6 +310,9 @@ impl TorrentStateLive {
             finished_notify: Notify::new(),
             down_speed_estimator,
             up_speed_estimator,
+            counters_moved: Default::default(),
+            #[cfg(test)]
+            speed_samples: AtomicU64::new(0),
             cancellation_token,
             have_broadcast_tx,
             session_stats,
@@ -309,9 +328,28 @@ impl TorrentStateLive {
             debug_span!(parent: state.shared.span.clone(), "speed_estimator_updater"),
             format!("[{}]speed_estimator_updater", state.shared.id),
             {
+                let counters_moved = state.counters_moved.clone();
                 let state = Arc::downgrade(&state);
                 async move {
+                    // Once both windows are still, sampling stops until a counter moves: the
+                    // snapshots skipped would all repeat the last, and the speeds read 0 either
+                    // way. On waking, the windows are restamped as if sampling had gone on.
+                    let mut still: Option<(u64, u64)> = None;
                     loop {
+                        if let Some(was) = still {
+                            counters_moved.notified().await;
+                            let Some(state) = state.upgrade() else {
+                                return Ok(());
+                            };
+                            let stats = state.stats_snapshot();
+                            // A wake left over from before the windows went still.
+                            if (stats.fetched_bytes, stats.uploaded_bytes) == was {
+                                continue;
+                            }
+                            let now = Instant::now();
+                            state.down_speed_estimator.restamp(now, SPEED_SAMPLED_EVERY);
+                            state.up_speed_estimator.restamp(now, SPEED_SAMPLED_EVERY);
+                        }
                         let state = match state.upgrade() {
                             Some(state) => state,
                             None => return Ok(()),
@@ -329,7 +367,15 @@ impl TorrentStateLive {
                         state
                             .up_speed_estimator
                             .add_snapshot(stats.uploaded_bytes, None, now);
-                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        still = (state.down_speed_estimator.is_still()
+                            && state.up_speed_estimator.is_still())
+                        .then_some((fetched, stats.uploaded_bytes));
+                        #[cfg(test)]
+                        state.speed_samples.fetch_add(1, Ordering::Relaxed);
+                        if still.is_none() {
+                            drop(state);
+                            tokio::time::sleep(SPEED_SAMPLED_EVERY).await;
+                        }
                     }
                 }
             },
@@ -1158,6 +1204,7 @@ impl PeerConnectionHandler for &'_ PeerHandler {
             .stats
             .uploaded_bytes
             .fetch_add(bytes as u64, Ordering::Relaxed);
+        self.state.counters_moved.notify_one();
         self.state
             .session_stats
             .counters
@@ -1832,6 +1879,7 @@ impl PeerHandler {
             .stats
             .fetched_bytes
             .fetch_add(piece.len() as u64, Ordering::Relaxed);
+        self.state.counters_moved.notify_one();
         self.state
             .session_stats
             .counters
