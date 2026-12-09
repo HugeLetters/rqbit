@@ -587,6 +587,8 @@ impl Session {
                 .peer_id
                 .unwrap_or_else(|| generate_azereus_style(*b"rQ", crate_version!()));
             let token = opts.cancellation_token.take().unwrap_or_default();
+            // Shared with the persistence store, so `stop` waits for what it writes.
+            let tasks = TaskTracker::new();
 
             #[cfg(feature = "disable-upload")]
             if opts.disable_upload {
@@ -654,6 +656,7 @@ impl Session {
             async fn persistence_factory(
                 opts: &SessionOptions,
                 spawner: BlockingSpawner,
+                tasks: TaskTracker,
             ) -> anyhow::Result<(
                 Option<Arc<dyn SessionPersistenceStore>>,
                 Arc<dyn BitVFactory>,
@@ -676,7 +679,7 @@ impl Session {
                         };
 
                         let s = Arc::new(
-                            JsonSessionPersistenceStore::new(folder, spawner)
+                            JsonSessionPersistenceStore::new(folder, spawner, tasks)
                                 .await
                                 .context("error initializing JsonSessionPersistenceStore")?,
                         );
@@ -699,9 +702,10 @@ impl Session {
                     .unwrap_or(DEFAULT_BLOCKING_THREADS_IF_NOT_SET),
             );
 
-            let (persistence, bitv_factory) = persistence_factory(&opts, spawner.clone())
-                .await
-                .context("error initializing session persistence store")?;
+            let (persistence, bitv_factory) =
+                persistence_factory(&opts, spawner.clone(), tasks.clone())
+                    .await
+                    .context("error initializing session persistence store")?;
 
             let proxy_url = opts.connect.as_ref().and_then(|s| s.proxy_url.as_ref());
             let proxy_config = match proxy_url {
@@ -802,7 +806,7 @@ impl Session {
                 db: RwLock::new(Default::default()),
                 _cancellation_token_drop_guard: token.clone().drop_guard(),
                 cancellation_token: token,
-                tasks: TaskTracker::new(),
+                tasks,
                 announce_port: listen_result.as_ref().and_then(|l| l.announce_port),
                 listen_addr: listen_result.as_ref().map(|l| l.addr),
                 default_storage_factory: opts.default_storage_factory,
