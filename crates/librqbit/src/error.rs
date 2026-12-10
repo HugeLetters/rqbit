@@ -1,4 +1,3 @@
-use governor::InsufficientCapacity;
 use peer_binary_protocol::MessageDeserializeError;
 use tokio::sync::AcquireError;
 
@@ -91,13 +90,6 @@ pub enum Error {
 
     #[error("chunk tracker empty, torrent was paused")]
     ChunkTrackerEmpty,
-
-    #[error("rate limiting: insufficient capacity: {0:#}")]
-    RateLimitInsufficientCapacity(
-        #[from]
-        #[source]
-        InsufficientCapacity,
-    ),
 
     #[error("semaphore closed")]
     SemaphoreAcquireError(
