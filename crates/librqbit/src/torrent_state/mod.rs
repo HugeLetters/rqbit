@@ -105,6 +105,9 @@ pub(crate) struct ManagedTorrentLocked {
     pub(crate) paused: bool,
     pub(crate) state: ManagedTorrentState,
     pub(crate) only_files: Option<Vec<usize>>,
+    // The order files download in, as set by set_file_order(); None: by name. Kept over pause and
+    // resume.
+    pub(crate) file_order: Option<Vec<usize>>,
 }
 
 #[derive(Default)]
@@ -254,6 +257,27 @@ impl ManagedTorrent {
 
     pub fn only_files(&self) -> Option<Vec<usize>> {
         self.locked.read().only_files.clone()
+    }
+
+    /// The order [`Self::set_file_order`] set; None if it was never set (by name).
+    pub fn file_order(&self) -> Option<Vec<usize>> {
+        self.locked.read().file_order.clone()
+    }
+
+    /// Sets the order the files download in: indexes into the torrent's files, first to last. Files
+    /// it doesn't list follow, by name. It only orders: which files (and pieces) download is up to
+    /// `only_files`. Kept over pause and resume, and can be set in any state; on a live torrent it
+    /// applies from the next piece a peer is given.
+    pub fn set_file_order(&self, order: Vec<usize>) -> anyhow::Result<()> {
+        let metadata = self.metadata.load();
+        let metadata = metadata.as_ref().context("torrent is not resolved")?;
+        let mut g = self.locked.write();
+        let file_priorities = live::make_file_priorities(&metadata.file_infos, Some(&order))?;
+        if let ManagedTorrentState::Live(live) = &g.state {
+            live.set_file_priorities(file_priorities);
+        }
+        g.file_order = Some(order);
+        Ok(())
     }
 
     pub fn with_state<R>(&self, f: impl FnOnce(&ManagedTorrentState) -> R) -> R {
@@ -419,9 +443,11 @@ impl ManagedTorrent {
                     if start_paused {
                         return Ok(());
                     }
+                    let file_order = g.file_order.clone();
                     let paused = g.state.take().assert_paused();
                     let (tx, rx) = tokio::sync::oneshot::channel();
-                    let live = TorrentStateLive::new(paused, tx, token.clone())?;
+                    let live =
+                        TorrentStateLive::new(paused, file_order.as_deref(), tx, token.clone())?;
                     g.state = ManagedTorrentState::Live(live.clone());
                     t.state_change_notify.notify_waiters();
 

@@ -96,7 +96,7 @@ use crate::{
     session_stats::SessionStats,
     stream_connect::ConnectionKind,
     torrent_state::{peer::Peer, utils::atomic_inc},
-    type_aliases::{BF, FilePriorities, FileStorage, PeerHandle},
+    type_aliases::{BF, FileInfos, FilePriorities, FileStorage, PeerHandle},
 };
 
 use self::{
@@ -222,6 +222,27 @@ pub struct TorrentStateLive {
     ratelimits: Limits,
 }
 
+/// The order to download files in: `order`'s first (as `ManagedTorrent::set_file_order` sets it), then
+/// the others by name, cause many torrents have random sort order. Every file is in it exactly once,
+/// whatever `order` is: it orders files, it doesn't select them.
+pub(crate) fn make_file_priorities(
+    file_infos: &FileInfos,
+    order: Option<&[usize]>,
+) -> anyhow::Result<FilePriorities> {
+    let order = order.unwrap_or_default();
+    let mut listed = vec![false; file_infos.len()];
+    for &id in order {
+        let seen = listed
+            .get_mut(id)
+            .with_context(|| format!("file order contains invalid value {id}"))?;
+        anyhow::ensure!(!*seen, "file order contains {id} twice");
+        *seen = true;
+    }
+    let mut rest: Vec<usize> = (0..file_infos.len()).filter(|&id| !listed[id]).collect();
+    rest.sort_unstable_by_key(|&id| file_infos[id].relative_filename.as_path());
+    Ok(order.iter().copied().chain(rest).collect())
+}
+
 /// How often the speed sampler snapshots a torrent's counters while they may move.
 const SPEED_SAMPLED_EVERY: Duration = Duration::from_millis(100);
 
@@ -243,6 +264,7 @@ impl TorrentStateLive {
 
     pub(crate) fn new(
         paused: TorrentStatePaused,
+        file_order: Option<&[usize]>,
         fatal_errors_tx: tokio::sync::oneshot::Sender<anyhow::Error>,
         cancellation_token: CancellationToken,
     ) -> anyhow::Result<Arc<Self>> {
@@ -259,19 +281,7 @@ impl TorrentStateLive {
         let have_bytes = paused.chunk_tracker.get_hns().have_bytes;
         let lengths = *paused.chunk_tracker.get_lengths();
 
-        // TODO: make it configurable
-        let file_priorities = {
-            let mut pri = (0..paused.metadata.file_infos.len()).collect::<Vec<usize>>();
-            // sort by filename, cause many torrents have random sort order.
-            pri.sort_unstable_by_key(|id| {
-                paused
-                    .metadata
-                    .file_infos
-                    .get(*id)
-                    .map(|fi| fi.relative_filename.as_path())
-            });
-            pri
-        };
+        let file_priorities = make_file_priorities(&paused.metadata.file_infos, file_order)?;
 
         let (have_broadcast_tx, _) = tokio::sync::broadcast::channel(128);
 
@@ -858,6 +868,15 @@ impl TorrentStateLive {
             warn!(id=self.shared.id, info_hash=?self.shared.info_hash, "there's nowhere to send fatal error, receiver is dead");
         }
         Err(res)
+    }
+
+    pub(crate) fn set_file_priorities(&self, file_priorities: FilePriorities) {
+        self.lock_write("set_file_priorities").file_priorities = file_priorities;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn file_priorities(&self) -> FilePriorities {
+        self.lock_read("file_priorities").file_priorities.clone()
     }
 
     pub(crate) fn update_only_files(&self, only_files: &HashSet<usize>) -> anyhow::Result<()> {
@@ -2159,4 +2178,42 @@ fn format_peer_client_name(value: &ByteBuf<'_>) -> Option<String> {
     }
 
     Some(client_name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::make_file_priorities;
+    use crate::{file_info::FileInfo, type_aliases::FileInfos};
+
+    fn files(names: &[&str]) -> FileInfos {
+        names
+            .iter()
+            .map(|name| FileInfo {
+                relative_filename: name.into(),
+                offset_in_torrent: 0,
+                len: 0,
+                piece_range: 0..0,
+                attrs: Default::default(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_make_file_priorities() {
+        let files = files(&["c", "a", "d", "b"]);
+        let it = |order: Option<&[usize]>| make_file_priorities(&files, order).unwrap();
+        assert_eq!(it(None), [1, 3, 0, 2], "by name");
+        assert_eq!(it(Some(&[])), [1, 3, 0, 2], "by name");
+        assert_eq!(it(Some(&[2])), [2, 1, 3, 0], "the rest by name");
+        assert_eq!(it(Some(&[2, 0, 1, 3])), [2, 0, 1, 3], "as given");
+
+        assert!(
+            make_file_priorities(&files, Some(&[4])).is_err(),
+            "no such file"
+        );
+        assert!(
+            make_file_priorities(&files, Some(&[1, 1])).is_err(),
+            "twice"
+        );
+    }
 }

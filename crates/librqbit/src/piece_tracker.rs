@@ -801,4 +801,59 @@ mod tests {
             _ => panic!("Expected Stolen, got {:?}", result),
         }
     }
+
+    // Files download in the order given, and a piece two files share with the first of them. A file
+    // that isn't selected gives none of its own pieces, wherever it is in the order.
+    #[test]
+    fn test_acquire_in_file_order() {
+        let file = |name: &str, offset: u64, len: u64, pieces: std::ops::Range<u32>| {
+            crate::file_info::FileInfo {
+                relative_filename: name.into(),
+                offset_in_torrent: offset,
+                len,
+                piece_range: pieces,
+                attrs: Default::default(),
+            }
+        };
+        const PIECE: u64 = 16384;
+        // Pieces: a has 0 and half of 1, b the other half and 2, c (not selected) has 3, d has 4.
+        let file_infos = vec![
+            file("a", 0, PIECE * 3 / 2, 0..2),
+            file("b", PIECE * 3 / 2, PIECE * 3 / 2, 1..3),
+            file("c", PIECE * 3, PIECE, 3..4),
+            file("d", PIECE * 4, PIECE, 4..5),
+        ];
+        let acquired_from = |file_priorities: FilePriorities, has: &[u32]| {
+            let lengths = Lengths::new(PIECE * 5, PIECE as u32).unwrap();
+            let bf = || {
+                BF::from_boxed_slice(vec![0u8; lengths.piece_bitfield_bytes()].into_boxed_slice())
+            };
+            let mut selected = bf();
+            for piece in [0, 1, 2, 4] {
+                selected.set(piece, true);
+            }
+            let chunks =
+                ChunkTracker::new(bf().into_dyn(), selected, lengths, &file_infos).unwrap();
+            let mut tracker = PieceTracker::new(chunks);
+            let mut acquired = Vec::new();
+            while let AcquireResult::Reserved(piece) = tracker.acquire_piece(AcquireRequest {
+                peer: peer(1),
+                peer_avg_time: None,
+                priority_pieces: std::iter::empty(),
+                file_priorities: &file_priorities,
+                file_infos: &file_infos,
+                peer_has_piece: |piece| has.contains(&piece.get()),
+                can_steal: |_| true,
+            }) {
+                acquired.push(piece.get());
+            }
+            acquired
+        };
+        let acquired = |file_priorities| acquired_from(file_priorities, &[0, 1, 2, 3, 4]);
+        assert_eq!(acquired(vec![0, 1, 2, 3]), [0, 1, 2, 4]);
+        assert_eq!(acquired(vec![3, 1, 0, 2]), [4, 1, 2, 0]);
+        assert_eq!(acquired(vec![2, 1, 3, 0]), [1, 2, 4, 0]);
+        // A peer without the first file's pieces isn't idle: it gives the next's.
+        assert_eq!(acquired_from(vec![3, 1, 0, 2], &[0, 2, 3]), [2, 0]);
+    }
 }
