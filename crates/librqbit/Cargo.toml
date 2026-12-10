@@ -58,7 +58,6 @@ librqbit-upnp.workspace = true
 upnp-serve = { workspace = true, optional = true }
 
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "fs", "io-util"] }
-governor.workspace = true
 console-subscriber = { workspace = true, optional = true }
 axum = { workspace = true, optional = true }
 tower-http = { workspace = true, features = ["cors", "trace"], optional = true }
@@ -118,6 +117,7 @@ windows = { workspace = true, features = ["Win32", "Win32_System", "Win32_System
 anyhow.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber = { workspace = true, features = ["fmt", "std"] }
 tokio-test.workspace = true
 tempfile.workspace = true
