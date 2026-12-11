@@ -13,7 +13,7 @@ use crate::{
 
 use super::test_util::create_default_random_dir_with_torrents;
 
-async fn e2e_stream() -> anyhow::Result<()> {
+async fn e2e_stream(server_port: u16, streams: usize) -> anyhow::Result<()> {
     setup_test_logging();
     let files = create_default_random_dir_with_torrents(1, 8192, Some("test_e2e_stream"));
     let torrent = create_torrent(
@@ -35,7 +35,7 @@ async fn e2e_stream() -> anyhow::Result<()> {
             peer_id: Some(TestPeerMetadata::good().as_peer_id()),
             persistence: None,
             listen: Some(crate::listen::ListenerOptions {
-                listen_addr: (Ipv4Addr::LOCALHOST, 16001).into(),
+                listen_addr: (Ipv4Addr::LOCALHOST, server_port).into(),
                 ..Default::default()
             }),
             ..Default::default()
@@ -80,6 +80,7 @@ async fn e2e_stream() -> anyhow::Result<()> {
             dht: None,
             persistence: None,
             peer_id: Some(TestPeerMetadata::good().as_peer_id()),
+            runtime_worker_threads: Some(2),
             ..Default::default()
         },
     )
@@ -104,12 +105,17 @@ async fn e2e_stream() -> anyhow::Result<()> {
 
     info!("client torrent initialized, starting stream");
 
-    let mut stream = client_handle.stream(0).await?;
-    let mut buf = Vec::<u8>::with_capacity(8192);
-    stream.read_to_end(&mut buf).await?;
+    let mut open = Vec::new();
+    for _ in 0..streams {
+        open.push(client_handle.clone().stream(0).await?);
+    }
+    for mut stream in open {
+        let mut buf = Vec::<u8>::with_capacity(8192);
+        stream.read_to_end(&mut buf).await?;
 
-    if buf != orig_content {
-        panic!("contents differ")
+        if buf != orig_content {
+            panic!("contents differ")
+        }
     }
 
     Ok(())
@@ -117,5 +123,12 @@ async fn e2e_stream() -> anyhow::Result<()> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_e2e_stream() -> anyhow::Result<()> {
-    timeout(Duration::from_secs(10), e2e_stream()).await?
+    timeout(Duration::from_secs(10), e2e_stream(16001, 1)).await?
+}
+
+// More streams open at once than the session has threads for blocking work (2 here): the pieces
+// they wait for are still written.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_e2e_many_streams() -> anyhow::Result<()> {
+    timeout(Duration::from_secs(10), e2e_stream(16002, 5)).await?
 }
