@@ -13,10 +13,8 @@ use anyhow::Context;
 use dashmap::DashMap;
 
 use librqbit_core::lengths::{CurrentPiece, Lengths, ValidPieceIndex};
-use tokio::{
-    io::{AsyncRead, AsyncSeek},
-    sync::OwnedSemaphorePermit,
-};
+use tokio::io::{AsyncRead, AsyncSeek};
+use tokio_util::sync::PollSemaphore;
 use tracing::{debug, trace};
 
 use crate::{ManagedTorrent, file_info::FileInfo, storage::TorrentStorage};
@@ -142,7 +140,9 @@ pub struct FileStream {
     file_len: u64,
     file_torrent_abs_offset: u64,
 
-    _blocking_permit: OwnedSemaphorePermit,
+    // Permits to read from disk: one is held only for as long as a read takes. A stream waiting
+    // for a piece holds none, as the piece's own chunks need one to be written.
+    blocking_permits: PollSemaphore,
 }
 
 macro_rules! map_io_err {
@@ -201,6 +201,11 @@ impl AsyncRead for FileStream {
             debug!(stream_id = self.stream_id, file_id = self.file_id, piece_id = %current.id, "poll pending, not have");
             return Poll::Pending;
         }
+
+        // The session's semaphore is never closed.
+        let Poll::Ready(Some(_permit)) = self.blocking_permits.poll_acquire(cx) else {
+            return Poll::Pending;
+        };
 
         // actually stream the piece
         let buf = tbuf.initialize_unfilled();
@@ -263,6 +268,9 @@ impl AsyncSeek for FileStream {
         }
 
         self.as_mut().set_position(map_io_err!(new_pos.try_into())?);
+        // Leave the queue for a permit, if a read abandoned for this seek was in it: what nobody
+        // polls could be given one and keep it.
+        self.blocking_permits = PollSemaphore::new(self.torrent.shared.spawner.semaphore());
         debug!(stream_id = self.stream_id, position = self.position, "seek");
         Ok(())
     }
@@ -348,7 +356,7 @@ impl ManagedTorrent {
             &metadata,
         )?;
         let streams = self.streams()?;
-        let blocking_permit = self.shared().spawner.semaphore().acquire_owned().await?;
+        let blocking_permits = PollSemaphore::new(self.shared().spawner.semaphore());
         let s = FileStream {
             stream_id: streams.next_id(),
             streams: streams.clone(),
@@ -357,7 +365,7 @@ impl ManagedTorrent {
 
             file_len: fd_len,
             file_torrent_abs_offset: fd_offset,
-            _blocking_permit: blocking_permit,
+            blocking_permits,
             torrent: self,
             metadata,
         };
