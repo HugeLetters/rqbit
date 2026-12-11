@@ -6,7 +6,7 @@ use std::{
     time::Instant,
 };
 
-use anyhow::Context;
+use anyhow::{Context, bail};
 
 use rand::{RngExt, seq::IteratorRandom};
 use size_format::SizeFormatterBinary as SF;
@@ -170,7 +170,8 @@ impl TorrentStateInitializing {
             })
             .await;
 
-        if is_broken {
+        // Removed or paused meanwhile: what's saved may be the same torrent's, added again.
+        if is_broken && !self.is_pause_requested() {
             warn!(
                 id = ?self.shared.id,
                 info_hash = ?self.shared.info_hash,
@@ -183,7 +184,7 @@ impl TorrentStateInitializing {
             return None;
         }
 
-        Some(hp)
+        (!is_broken).then_some(hp)
     }
 
     pub async fn check(&self) -> anyhow::Result<TorrentStatePaused> {
@@ -221,6 +222,11 @@ impl TorrentStateInitializing {
                             .initial_check(&self.checked_bytes, &self.pause_requested)
                     })
                     .await?;
+                // The last read may have taken long: the torrent may have been removed meanwhile, and
+                // added again, whose pieces are saved at the same place.
+                if self.is_pause_requested() {
+                    bail!("initial check paused");
+                }
                 bitv_factory
                     .store_initial_check(id, have_pieces)
                     .await
