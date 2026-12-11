@@ -2,7 +2,7 @@ use anyhow::{Context, bail};
 use bstr::BStr;
 use futures::{StreamExt, TryFutureExt, stream::FuturesUnordered};
 use librqbit_dualstack_sockets::{BindDevice, UdpSocket};
-use network_interface::{NetworkInterface, NetworkInterfaceConfig};
+use network_interface::NetworkInterface;
 use reqwest::Client;
 use serde_derive::Deserialize;
 use std::{
@@ -10,7 +10,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4},
     time::Duration,
 };
-use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tracing::{Instrument, Span, debug, debug_span, trace, warn};
 use url::Url;
 
@@ -18,6 +18,8 @@ const SERVICE_TYPE_WAN_IP_CONNECTION: &str = "urn:schemas-upnp-org:service:WANIP
 const SSDP_MULTICAST_IP: SocketAddr =
     SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(239, 255, 255, 250), 1900));
 pub const SSDP_SEARCH_WAN_IPCONNECTION_ST: &str = "urn:schemas-upnp-org:service:WANIPConnection:1";
+/// How long a router gets to answer a request.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 pub const SSDP_SEARCH_ROOT_ST: &str = "upnp:rootdevice";
 
 pub fn make_ssdp_search_request(kind: &str) -> String {
@@ -29,6 +31,18 @@ pub fn make_ssdp_search_request(kind: &str) -> String {
             ST: {kind}\r\n\
             \r\n"
     )
+}
+
+/// The address this machine talks to `router` from, as the OS routes it: of two on the router's
+/// network, always the same one. Connecting a UDP socket sends nothing.
+fn local_ip_to(router: SocketAddr) -> std::io::Result<IpAddr> {
+    let any: IpAddr = match router {
+        SocketAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
+        SocketAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
+    };
+    let socket = std::net::UdpSocket::bind((any, 0))?;
+    socket.connect(router)?;
+    Ok(socket.local_addr()?.ip())
 }
 
 pub fn get_local_ip_relative_to(
@@ -106,7 +120,9 @@ async fn forward_port(
 
     let url = control_url;
 
-    let client = reqwest::Client::new();
+    // Without a timeout, a request under way as the machine changes networks may never end, and its
+    // port would never be forwarded again.
+    let client = Client::builder().timeout(REQUEST_TIMEOUT).build()?;
     let response = client
         .post(url.clone())
         .header("Content-Type", "text/xml")
@@ -217,7 +233,6 @@ impl Service {
 struct UpnpEndpoint {
     discover_response: UpnpDiscoverResponse,
     data: RootDesc,
-    nics: Vec<NetworkInterface>,
 }
 
 impl UpnpEndpoint {
@@ -235,13 +250,6 @@ impl UpnpEndpoint {
             .devices
             .iter()
             .flat_map(move |d| d.iter_services(self_span.clone()))
-    }
-
-    fn my_local_ip(&self) -> anyhow::Result<IpAddr> {
-        let received_from = self.discover_response.received_from;
-        let local_ip = get_local_ip_relative_to(received_from, &self.nics)
-            .with_context(|| format!("can't determine local IP relative to {received_from}"))?;
-        Ok(local_ip)
     }
 
     fn get_wan_ip_control_urls(&self) -> impl Iterator<Item = (tracing::Span, Url)> + '_ {
@@ -265,7 +273,9 @@ pub struct UpnpDiscoverResponse {
 }
 
 pub async fn discover_services(location: Url) -> anyhow::Result<RootDesc> {
-    let response = Client::new()
+    let response = Client::builder()
+        .timeout(REQUEST_TIMEOUT)
+        .build()?
         .get(location.clone())
         .send()
         .await
@@ -382,10 +392,14 @@ impl Default for UpnpPortForwarderOptions {
     }
 }
 
+/// This machine's address on the network `router` is on.
+type LocalIp = Box<dyn Fn(SocketAddr) -> anyhow::Result<IpAddr> + Send + Sync>;
+
 pub struct UpnpPortForwarder {
     ports: Vec<u16>,
     opts: UpnpPortForwarderOptions,
     bind_device: Option<BindDevice>,
+    local_ip: LocalIp,
 }
 
 impl UpnpPortForwarder {
@@ -401,6 +415,10 @@ impl UpnpPortForwarder {
             ports,
             opts: opts.unwrap_or_default(),
             bind_device,
+            local_ip: Box::new(|router| {
+                local_ip_to(router)
+                    .with_context(|| format!("can't determine local IP relative to {router}"))
+            }),
         })
     }
 
@@ -409,12 +427,9 @@ impl UpnpPortForwarder {
         discover_response: UpnpDiscoverResponse,
     ) -> anyhow::Result<UpnpEndpoint> {
         let services = discover_services(discover_response.location.clone()).await?;
-        let nics = network_interface::NetworkInterface::show()
-            .context("error listing network interfaces")?;
         Ok(UpnpEndpoint {
             discover_response,
             data: services,
-            nics,
         })
     }
 
@@ -431,7 +446,7 @@ impl UpnpPortForwarder {
         .await
     }
 
-    async fn discovery(&self, tx: UnboundedSender<UpnpDiscoverResponse>) -> anyhow::Result<()> {
+    async fn discovery(&self, tx: UnboundedSender<UpnpDiscoverResponse>) -> ! {
         let mut discover_interval = tokio::time::interval(self.opts.discover_interval);
         discover_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -443,23 +458,30 @@ impl UpnpPortForwarder {
         }
     }
 
-    async fn manage_port(&self, control_url: Url, local_ip: IpAddr, port: u16) -> ! {
+    /// Forwards `port` on `router` again before each lease ends, to the address this machine has
+    /// then: it may have changed since the last time.
+    async fn manage_port(&self, control_url: Url, router: SocketAddr, port: u16) -> ! {
         let lease_duration = self.opts.lease_duration;
         let mut interval = tokio::time::interval(lease_duration / 2);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         loop {
             interval.tick().await;
-            if let Err(e) = forward_port(control_url.clone(), local_ip, port, lease_duration).await
-            {
+            let forwarded = match (self.local_ip)(router) {
+                Ok(local_ip) => {
+                    forward_port(control_url.clone(), local_ip, port, lease_duration).await
+                }
+                Err(e) => Err(e),
+            };
+            if let Err(e) = forwarded {
                 warn!("failed to forward port: {e:#}");
             }
         }
     }
 
-    async fn manage_service(&self, control_url: Url, local_ip: IpAddr) -> anyhow::Result<()> {
+    async fn manage_service(&self, control_url: Url, router: SocketAddr) -> anyhow::Result<()> {
         futures::future::join_all(self.ports.iter().cloned().map(|port| {
-            self.manage_port(control_url.clone(), local_ip, port)
+            self.manage_port(control_url.clone(), router, port)
                 .instrument(debug_span!("manage_port", port = port))
         }))
         .await;
@@ -467,21 +489,23 @@ impl UpnpPortForwarder {
     }
 
     pub async fn run_forever(self) -> ! {
-        let (discover_tx, mut discover_rx) = unbounded_channel();
-        let discovery = self.discovery(discover_tx);
+        let (discover_tx, discover_rx) = unbounded_channel();
+        tokio::select! {
+            never = self.discovery(discover_tx) => never,
+            never = self.forward(discover_rx) => never,
+        }
+    }
 
+    /// Forwards the ports on every router that answers a search.
+    async fn forward(&self, mut discovered: UnboundedReceiver<UpnpDiscoverResponse>) -> ! {
         let mut spawned_tasks = HashSet::<Url>::new();
 
         let mut endpoints = FuturesUnordered::new();
         let mut service_managers = FuturesUnordered::new();
 
-        tokio::pin!(discovery);
-
         loop {
             tokio::select! {
-                _ = &mut discovery => {},
-                r = discover_rx.recv() => {
-                    let r = r.unwrap();
+                Some(r) = discovered.recv() => {
                     let location = r.location.clone();
                     endpoints.push(self.parse_endpoint(r).map_err(|e| {
                         debug!("error parsing endpoint: {e:#}");
@@ -489,29 +513,14 @@ impl UpnpPortForwarder {
                     }).instrument(debug_span!("parse endpoint", location=location.to_string())));
                 },
                 Some(Ok(endpoint)) = endpoints.next(), if !endpoints.is_empty() => {
-                    let mut local_ip = None;
                     for (span, control_url) in endpoint.get_wan_ip_control_urls() {
                         if spawned_tasks.contains(&control_url) {
                             debug!("already spawned for {}", control_url);
                             continue;
                         }
-                        let ip = match local_ip {
-                            Some(ip) => ip,
-                            None => {
-                                match endpoint.my_local_ip() {
-                                    Ok(ip) => {
-                                        local_ip = Some(ip);
-                                        ip
-                                    },
-                                    Err(e) => {
-                                        warn!("failed to determine local IP for endpoint at {}: {:#}", endpoint.location(), e);
-                                        break;
-                                    }
-                                }
-                            }
-                        };
+                        let router = endpoint.discover_response.received_from;
                         spawned_tasks.insert(control_url.clone());
-                        service_managers.push(self.manage_service(control_url, ip).instrument(span))
+                        service_managers.push(self.manage_service(control_url, router).instrument(span))
                     }
                 },
                 _ = service_managers.next(), if !service_managers.is_empty() => {
@@ -524,9 +533,125 @@ impl UpnpPortForwarder {
 
 #[cfg(test)]
 mod tests {
-    use quick_xml::de::from_str;
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        net::{IpAddr, SocketAddr, TcpListener},
+        sync::{
+            Arc,
+            atomic::{AtomicU8, Ordering},
+        },
+        time::Duration,
+    };
 
-    use crate::{Device, DeviceList, RootDesc, Service, ServiceList};
+    use quick_xml::de::from_str;
+    use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+
+    use crate::{
+        Device, DeviceList, RootDesc, Service, ServiceList, UpnpDiscoverResponse,
+        UpnpPortForwarder, UpnpPortForwarderOptions,
+    };
+
+    /// A pretend router on loopback: it answers a GET with its description and a POST with what
+    /// `answer` says to the request's body (a status and a body). Where it is, and the bodies
+    /// POSTed to it.
+    fn router(
+        answer: impl Fn(&str) -> (u16, String) + Send + 'static,
+    ) -> (SocketAddr, UnboundedReceiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (posted, posts) = unbounded_channel();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                reader.read_line(&mut first).unwrap();
+                let mut len = 0;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if let Some(v) = line.to_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap();
+                    }
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                }
+                let mut body = vec![0; len];
+                reader.read_exact(&mut body).unwrap();
+                let body = String::from_utf8(body).unwrap();
+                let (status, out) = if first.starts_with("GET") {
+                    (200, include_str!("resources/test/devices-0.xml").to_owned())
+                } else {
+                    let answer = answer(&body);
+                    let _ = posted.send(body);
+                    answer
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{out}",
+                    out.len()
+                );
+            }
+        });
+        (addr, posts)
+    }
+
+    /// A forwarder of port 4240 that tries again every 10 ms.
+    fn forwarder() -> UpnpPortForwarder {
+        let opts = UpnpPortForwarderOptions {
+            lease_duration: Duration::from_millis(20),
+            ..Default::default()
+        };
+        UpnpPortForwarder::new(vec![4240], Some(opts), None).unwrap()
+    }
+
+    /// The router at `addr` answers a search.
+    fn found(tx: &UnboundedSender<UpnpDiscoverResponse>, addr: SocketAddr) {
+        tx.send(UpnpDiscoverResponse {
+            received_from: addr,
+            location: format!("http://{addr}/desc.xml").parse().unwrap(),
+        })
+        .unwrap();
+    }
+
+    async fn next_mapped_to(posts: &mut UnboundedReceiver<String>, ip: IpAddr) {
+        let wanted = format!("<NewInternalClient>{ip}</NewInternalClient>");
+        let mapped = async { while !posts.recv().await.unwrap().contains(&wanted) {} };
+        tokio::time::timeout(Duration::from_secs(10), mapped)
+            .await
+            .unwrap_or_else(|_| panic!("never mapped to {ip}"));
+    }
+
+    #[test]
+    fn the_local_address_is_the_one_the_router_is_talked_to_from() {
+        let loopback: IpAddr = [127, 0, 0, 1].into();
+        assert_eq!(
+            crate::local_ip_to((loopback, 1900).into()).unwrap(),
+            loopback
+        );
+    }
+
+    #[tokio::test]
+    async fn a_new_local_address_is_the_one_mapped_from_then_on() {
+        let (addr, mut posts) = router(|_| (200, String::new()));
+        let mut forwarder = forwarder();
+        let host = Arc::new(AtomicU8::new(5));
+        let now = host.clone();
+        forwarder.local_ip = Box::new(move |_| Ok([10, 0, 0, now.load(Ordering::SeqCst)].into()));
+        let (tx, rx) = unbounded_channel();
+        found(&tx, addr);
+        tokio::select! {
+            _ = forwarder.forward(rx) => {}
+            _ = async {
+                next_mapped_to(&mut posts, [10, 0, 0, 5].into()).await;
+                host.store(6, Ordering::SeqCst);
+                // The router answers the next search, as before.
+                found(&tx, addr);
+                next_mapped_to(&mut posts, [10, 0, 0, 6].into()).await;
+            } => {}
+        }
+    }
 
     #[test]
     fn test_parse_root_desc() {
