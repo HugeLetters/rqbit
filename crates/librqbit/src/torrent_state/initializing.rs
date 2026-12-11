@@ -295,7 +295,7 @@ impl TorrentStateInitializing {
         let paused = TorrentStatePaused {
             shared: self.shared.clone(),
             metadata: self.metadata.clone(),
-            files: self.files.take()?,
+            files: self.files.take()?.into(),
             chunk_tracker,
             streams: Arc::new(Default::default()),
         };
