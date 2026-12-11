@@ -151,15 +151,12 @@ impl PieceTracker {
         // Then check naturally ordered queued pieces
         // Note: iter_queued_pieces only returns pieces in queue_pieces (not in-flight). One being
         // hashed is there too if its file was selected again meanwhile (update_only_files).
-        let queued: Vec<_> = self
+        let queued = self
             .chunks
             .iter_queued_pieces(req.file_priorities, req.file_infos)
-            .collect();
-
-        for piece in queued {
-            if !self.hashing.contains(&piece) && (req.peer_has_piece)(piece) {
-                return self.reserve_piece(piece, req.peer);
-            }
+            .find(|piece| !self.hashing.contains(piece) && (req.peer_has_piece)(*piece));
+        if let Some(piece) = queued {
+            return self.reserve_piece(piece, req.peer);
         }
 
         // 3. Try steal with 3x threshold (moderately slow peer)
@@ -862,6 +859,179 @@ mod tests {
             }
             _ => panic!("Expected Stolen, got {:?}", result),
         }
+    }
+
+    // The queue as iter_queued_pieces() walked it before it skipped any: every piece of every file, in
+    // order. What the tests below compare it with.
+    fn walk_queued<'a>(
+        chunks: &'a ChunkTracker,
+        file_priorities: &'a FilePriorities,
+        file_infos: &'a FileInfos,
+    ) -> impl Iterator<Item = ValidPieceIndex> + 'a {
+        file_priorities
+            .iter()
+            .filter_map(|p| Some((*p, file_infos.get(*p)?)))
+            .filter(|(id, f)| chunks.per_file_have_bytes()[*id] != f.len)
+            .flat_map(|(_id, f)| f.iter_piece_priorities())
+            .filter(|id| chunks.is_queued(*id))
+            .filter_map(|id| chunks.get_lengths().validate_piece_index(id as u32))
+    }
+
+    // The pieces peers get, and their order, are those of the walk over every piece, whatever the
+    // files, their order and selection, what peers have, and what a stream asks for first.
+    #[test]
+    fn test_acquires_as_a_walk_over_every_piece() {
+        use rand::{RngExt, SeedableRng, rngs::SmallRng, seq::SliceRandom};
+
+        const PIECE: u64 = 16384;
+        let (mut streamed, mut queued, mut none) = (0, 0, 0);
+        for seed in 0..500 {
+            let mut rng = SmallRng::seed_from_u64(seed);
+
+            // Files of no bytes, within a piece, of a few and of many, starting anywhere in a piece.
+            let mut file_infos: FileInfos = Vec::new();
+            let mut total = 0;
+            for id in 0..rng.random_range(1..12usize) {
+                let max = [1, 300, PIECE * 4, PIECE * 100][rng.random_range(0..4usize)];
+                let len = rng.random_range(0..=max);
+                file_infos.push(crate::file_info::FileInfo {
+                    relative_filename: id.to_string().into(),
+                    offset_in_torrent: total,
+                    len,
+                    piece_range: 0..0,
+                    attrs: Default::default(),
+                });
+                file_infos[id].attrs.padding = rng.random_bool(0.1);
+                total += len;
+            }
+            if total == 0 {
+                continue;
+            }
+            let lengths = Lengths::new(total, PIECE as u32).unwrap();
+            for f in &mut file_infos {
+                f.piece_range = lengths.iter_pieces_within_offset(f.offset_in_torrent, f.len);
+            }
+            let pieces = lengths.total_pieces();
+
+            let some_files = |rng: &mut SmallRng| -> HashSet<usize> {
+                (0..file_infos.len())
+                    .filter(|_| rng.random_bool(0.7))
+                    .collect()
+            };
+            let bitfield = |density: f64, rng: &mut SmallRng| {
+                let mut bf = BF::from_boxed_slice(vec![0u8; lengths.piece_bitfield_bytes()].into());
+                for id in 0..pieces as usize {
+                    bf.set(id, rng.random_bool(density));
+                }
+                bf
+            };
+            let density = [0.0, 0.5, 0.95][rng.random_range(0..3usize)];
+            let have = bitfield(density, &mut rng);
+            let only = some_files(&mut rng);
+            let selected = crate::chunk_tracker::compute_selected_pieces(
+                &lengths,
+                |f| only.contains(&f),
+                &file_infos,
+            );
+            let chunks =
+                ChunkTracker::new(have.into_dyn(), selected, lengths, &file_infos).unwrap();
+            let mut tracker = PieceTracker::new(chunks);
+            let mut file_priorities = make_default_file_priorities(&file_infos);
+            let peers: Vec<BF> = [1.0, 0.5, 0.05]
+                .into_iter()
+                .map(|density| bitfield(density, &mut rng))
+                .collect();
+
+            for step in 0..200 {
+                let at = format!("seed {seed}, step {step}");
+                assert_eq!(
+                    tracker
+                        .chunks
+                        .iter_queued_pieces(&file_priorities, &file_infos)
+                        .collect::<Vec<_>>(),
+                    walk_queued(&tracker.chunks, &file_priorities, &file_infos).collect::<Vec<_>>(),
+                    "{at}"
+                );
+                // One of the pieces a peer is downloading, or that's being hashed.
+                let mut busy: Vec<_> = tracker.inflight.keys().copied().collect();
+                busy.sort_by_key(|p| p.get());
+                let busy = (!busy.is_empty()).then(|| busy[rng.random_range(0..busy.len())]);
+                let mut hashing: Vec<_> = tracker.hashing.iter().copied().collect();
+                hashing.sort_by_key(|p| p.get());
+                let hashing =
+                    (!hashing.is_empty()).then(|| hashing[rng.random_range(0..hashing.len())]);
+                match rng.random_range(0..20) {
+                    0 => file_priorities.shuffle(&mut rng),
+                    1 => {
+                        let only = some_files(&mut rng);
+                        tracker.update_only_files(&file_infos, &only).unwrap();
+                    }
+                    2 => {
+                        tracker.release_pieces_owned_by(peer(rng.random_range(0..3u8)));
+                    }
+                    3..6 => {
+                        busy.map(|p| tracker.take_inflight(p));
+                    }
+                    6..9 => {
+                        if let Some(p) = hashing {
+                            tracker.mark_piece_hash_ok(p);
+                            for (id, f) in file_infos.iter().enumerate() {
+                                if f.piece_range.contains(&p.get()) {
+                                    tracker.update_file_have_on_piece_completed(p, id, f);
+                                }
+                            }
+                        }
+                    }
+                    9..11 => {
+                        hashing.map(|p| tracker.mark_piece_hash_failed(p));
+                    }
+                    _ => {
+                        let id = rng.random_range(0..3u8);
+                        let has = &peers[id as usize];
+                        let asked = if rng.random_bool(0.3) { 8 } else { 0 };
+                        let stream: Vec<_> = (0..pieces)
+                            .filter(|_| rng.random_bool(0.1))
+                            .filter_map(|p| lengths.validate_piece_index(p))
+                            .take(asked)
+                            .collect();
+                        let from_stream = stream.iter().copied().find(|p| {
+                            !tracker.chunks.is_piece_have(*p)
+                                && !tracker.inflight.contains_key(p)
+                                && !tracker.hashing.contains(p)
+                                && has[p.get() as usize]
+                        });
+                        let from_queue =
+                            walk_queued(&tracker.chunks, &file_priorities, &file_infos)
+                                .find(|p| !tracker.hashing.contains(p) && has[p.get() as usize]);
+                        let expected = from_stream.or(from_queue);
+                        match (from_stream, from_queue) {
+                            (Some(_), _) => streamed += 1,
+                            (None, Some(_)) => queued += 1,
+                            (None, None) => none += 1,
+                        }
+                        let acquired = match tracker.acquire_piece(AcquireRequest {
+                            peer: peer(id),
+                            peer_avg_time: None,
+                            priority_pieces: stream.into_iter(),
+                            file_priorities: &file_priorities,
+                            file_infos: &file_infos,
+                            peer_has_piece: |p| has[p.get() as usize],
+                            can_steal: |_| true,
+                        }) {
+                            AcquireResult::Reserved(p) => Some(p),
+                            AcquireResult::NoneAvailable => None,
+                            AcquireResult::Stolen { .. } => panic!("{at}: stole a piece"),
+                        };
+                        assert_eq!(acquired, expected, "{at}");
+                    }
+                }
+            }
+        }
+        // It reached each of them.
+        assert!(
+            streamed > 1000 && queued > 1000 && none > 1000,
+            "{streamed} {queued} {none}"
+        );
     }
 
     // Files download in the order given, and a piece two files share with the first of them. A file

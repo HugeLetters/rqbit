@@ -242,10 +242,28 @@ impl ChunkTracker {
             .iter()
             .filter_map(|p| Some((*p, file_infos.get(*p)?)))
             .filter(|(id, f)| self.per_file_bytes[*id] != f.len)
-            .flat_map(|(_id, f)| f.iter_piece_priorities())
-            .filter(|id| self.queue_pieces[*id])
+            .flat_map(|(_id, f)| self.iter_queued_in(f))
             .filter_map(|id| id.try_into().ok())
             .filter_map(|id| self.lengths.validate_piece_index(id))
+    }
+
+    // The queued pieces of a file, in the order of FileInfo::iter_piece_priorities(). A peer asks
+    // for one after each piece it gets, so the rest of the file's pieces, after its first and last,
+    // are skipped eight at a time where none of the eight is queued.
+    fn iter_queued_in<'a>(&'a self, f: &'a FileInfo) -> impl Iterator<Item = usize> + 'a {
+        let ends = f.iter_piece_priorities().take(2);
+        let range = f.piece_range_usize();
+        let (start, end) = (range.start + 1, range.end.saturating_sub(1));
+        let bytes = self.queue_pieces.as_raw_slice();
+        let rest = (start / 8..end.div_ceil(8))
+            .filter(|byte| bytes[*byte] != 0)
+            .flat_map(move |byte| start.max(byte * 8)..end.min(byte * 8 + 8));
+        ends.chain(rest).filter(|id| self.queue_pieces[*id])
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_queued(&self, id: usize) -> bool {
+        self.queue_pieces[id]
     }
 
     pub(crate) fn is_piece_have(&self, id: ValidPieceIndex) -> bool {
