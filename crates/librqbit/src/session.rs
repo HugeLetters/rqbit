@@ -21,7 +21,7 @@ use crate::{
     dht_utils::{ReadMetainfoResult, read_metainfo_from_peer_receiver},
     ip_ranges::IpRanges,
     limits::{Limits, LimitsConfig},
-    listen::{Accept, ListenerOptions},
+    listen::{Accept, ListenerOptions, ListenerSignal},
     merge_streams::merge_streams,
     peer_connection::PeerConnectionOptions,
     read_buf::ReadBuf,
@@ -67,7 +67,10 @@ use librqbit_utp::BindDevice;
 use parking_lot::RwLock;
 use peer_binary_protocol::Handshake;
 use serde::{Deserialize, Serialize};
-use tokio::sync::Notify;
+use tokio::sync::{
+    Notify,
+    mpsc::{UnboundedSender, unbounded_channel},
+};
 use tokio_util::{
     sync::{CancellationToken, DropGuard},
     task::TaskTracker,
@@ -841,9 +844,14 @@ impl Session {
                         "tcp_listen",
                         {
                             let this = session.clone();
+                            let signals = listen.signals.clone();
                             async move {
-                                this.task_listener(tcp, max_pending_incoming_handshake_checks)
-                                    .await
+                                this.task_listener(
+                                    tcp,
+                                    max_pending_incoming_handshake_checks,
+                                    signals,
+                                )
+                                .await
                             }
                         },
                     );
@@ -856,9 +864,14 @@ impl Session {
                         "utp_listen",
                         {
                             let this = session.clone();
+                            let signals = listen.signals.clone();
                             async move {
-                                this.task_listener(utp, max_pending_incoming_handshake_checks)
-                                    .await
+                                this.task_listener(
+                                    utp,
+                                    max_pending_incoming_handshake_checks,
+                                    signals,
+                                )
+                                .await
                             }
                         },
                     );
@@ -871,7 +884,7 @@ impl Session {
                     session.spawn(
                         debug_span!(parent: session.rs(), "upnp_forward", port = announce_port),
                         "upnp_forward",
-                        Self::task_upnp_port_forwarder(announce_port, bind_device),
+                        Self::task_upnp_port_forwarder(announce_port, bind_device, listen.signals),
                     );
                 }
             }
@@ -989,6 +1002,7 @@ impl Session {
         self: Arc<Self>,
         l: A,
         max_pending_incoming_handshake_checks: usize,
+        signals: Option<UnboundedSender<ListenerSignal>>,
     ) -> anyhow::Result<()> {
         let mut futs = FuturesUnordered::new();
         let session = Arc::downgrade(&self);
@@ -1000,6 +1014,9 @@ impl Session {
                     match r {
                         Ok((addr, (read, write))) => {
                             trace!("accepted connection from {addr}");
+                            if let Some(signals) = &signals {
+                                let _ = signals.send(ListenerSignal::Accepted(addr));
+                            }
                             let session = session.upgrade().context("session is dead")?;
                             let span = debug_span!(parent: session.rs(), "incoming", addr=%addr);
                             futs.push(
@@ -1034,9 +1051,22 @@ impl Session {
     async fn task_upnp_port_forwarder(
         port: u16,
         bind_device: Option<BindDevice>,
+        signals: Option<UnboundedSender<ListenerSignal>>,
     ) -> anyhow::Result<()> {
         let pf = librqbit_upnp::UpnpPortForwarder::new(vec![port], None, bind_device)?;
-        pf.run_forever().await
+        let Some(signals) = signals else {
+            pf.run_forever().await
+        };
+        let (tx, mut outcomes) = unbounded_channel();
+        let tell = async {
+            while let Some(outcome) = outcomes.recv().await {
+                let _ = signals.send(ListenerSignal::PortForwarding(outcome));
+            }
+        };
+        tokio::select! {
+            never = pf.with_outcomes(tx).run_forever() => never,
+            _ = tell => Ok(()),
+        }
     }
 
     pub fn get_dht(&self) -> Option<&Dht> {

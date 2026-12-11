@@ -8,6 +8,7 @@ use serde_derive::Deserialize;
 use std::{
     collections::HashSet,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4},
+    sync::Mutex,
     time::Duration,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -91,12 +92,13 @@ pub fn get_local_ip_relative_to(
     bail!("couldn't find a local ip address")
 }
 
+/// Asks the router to forward `port` to `local_ip`: whether it does.
 async fn forward_port(
     control_url: Url,
     local_ip: IpAddr,
     port: u16,
     lease_duration: Duration,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     let request_body = format!(
         r#"
         <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"
@@ -143,12 +145,46 @@ async fn forward_port(
         .context("error reading response text")?;
 
     trace!(status = %status, text=response_text, "AddPortMapping response");
-    if !status.is_success() {
-        bail!("failed port forwarding: {}", status);
-    } else {
+    if status.is_success() {
         debug!(%local_ip, port, "successfully port forwarded");
+    } else {
+        warn!("failed port forwarding: {status}");
     }
-    Ok(())
+    Ok(status.is_success())
+}
+
+/// The address the router says it has on the internet.
+async fn external_ip(control_url: Url) -> anyhow::Result<IpAddr> {
+    let body = format!(
+        r#"
+        <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"
+            s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
+            <s:Body>
+                <u:GetExternalIPAddress xmlns:u="{SERVICE_TYPE_WAN_IP_CONNECTION}" />
+            </s:Body>
+        </s:Envelope>
+    "#
+    );
+    let text = Client::builder()
+        .timeout(REQUEST_TIMEOUT)
+        .build()?
+        .post(control_url)
+        .header("Content-Type", "text/xml")
+        .header(
+            "SOAPAction",
+            format!("\"{SERVICE_TYPE_WAN_IP_CONNECTION}#GetExternalIPAddress\""),
+        )
+        .body(body)
+        .send()
+        .await?
+        .error_for_status()?
+        .text()
+        .await?;
+    let (_, rest) = text
+        .split_once("<NewExternalIPAddress>")
+        .context("no address in the answer")?;
+    let (ip, _) = rest.split_once('<').context("no end to the address")?;
+    Ok(ip.trim().parse()?)
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -400,6 +436,43 @@ pub struct UpnpPortForwarder {
     opts: UpnpPortForwarderOptions,
     bind_device: Option<BindDevice>,
     local_ip: LocalIp,
+    outcomes: Option<UnboundedSender<Outcome>>,
+    /// The best a router answered since the last search ended, while `outcomes` are asked for.
+    answered: Mutex<Option<Outcome>>,
+}
+
+/// What came of forwarding the ports since the last search for routers, told as each search ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// The search couldn't be sent. [`ErrorKind::HostUnreachable`](std::io::ErrorKind) on macOS
+    /// is its Local Network privacy (or no network at all).
+    NotSent(std::io::ErrorKind),
+    /// No router answered.
+    NoAnswer,
+    /// A router answered, and refused.
+    Refused,
+    /// A router forwards the ports; `external_ip` is the address it says it has on the internet.
+    Forwarded { external_ip: Option<IpAddr> },
+}
+
+impl Outcome {
+    /// How likely it lets peers in, best last.
+    fn rank(&self) -> u8 {
+        let private = |ip: &IpAddr| match ip {
+            // A provider's own network is 100.64.0.0/10.
+            IpAddr::V4(ip) => ip.is_private() || ip.to_bits() >> 22 == 0x64400000 >> 22,
+            IpAddr::V6(_) => false,
+        };
+        match self {
+            Outcome::NotSent(_) | Outcome::NoAnswer => 0,
+            Outcome::Refused => 1,
+            Outcome::Forwarded {
+                external_ip: Some(ip),
+            } if private(ip) => 2,
+            Outcome::Forwarded { external_ip: None } => 3,
+            Outcome::Forwarded { .. } => 4,
+        }
+    }
 }
 
 impl UpnpPortForwarder {
@@ -419,7 +492,42 @@ impl UpnpPortForwarder {
                 local_ip_to(router)
                     .with_context(|| format!("can't determine local IP relative to {router}"))
             }),
+            outcomes: None,
+            answered: Mutex::new(None),
         })
+    }
+
+    /// Tells `outcomes` what came of each search.
+    pub fn with_outcomes(self, outcomes: UnboundedSender<Outcome>) -> Self {
+        Self {
+            outcomes: Some(outcomes),
+            ..self
+        }
+    }
+
+    /// A router, or one of its connections, answered: kept unless another answered better.
+    fn answered(&self, outcome: Outcome) {
+        let mut best = self.answered.lock().unwrap();
+        if best.is_none_or(|best| outcome.rank() >= best.rank()) {
+            *best = Some(outcome);
+        }
+    }
+
+    /// A search ended, with nothing sent if `error`.
+    fn searched(&self, error: Option<&anyhow::Error>) {
+        let Some(outcomes) = &self.outcomes else {
+            return;
+        };
+        let answered = self.answered.lock().unwrap().take();
+        let _ = outcomes.send(answered.unwrap_or_else(|| {
+            match error {
+                None => Outcome::NoAnswer,
+                Some(e) => Outcome::NotSent(
+                    e.downcast_ref::<std::io::Error>()
+                        .map_or(std::io::ErrorKind::Other, std::io::Error::kind),
+                ),
+            }
+        }));
     }
 
     async fn parse_endpoint(
@@ -452,9 +560,11 @@ impl UpnpPortForwarder {
 
         loop {
             discover_interval.tick().await;
-            if let Err(e) = self.discover_once(&tx).await {
+            let searched = self.discover_once(&tx).await;
+            if let Err(e) = &searched {
                 warn!("failed to run SSDP/UPNP discovery: {e:#}");
             }
+            self.searched(searched.as_ref().err());
         }
     }
 
@@ -464,6 +574,8 @@ impl UpnpPortForwarder {
         let lease_duration = self.opts.lease_duration;
         let mut interval = tokio::time::interval(lease_duration / 2);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // The last address the router said it has on the internet: one answer lost changes nothing.
+        let mut said = None;
 
         loop {
             interval.tick().await;
@@ -473,8 +585,17 @@ impl UpnpPortForwarder {
                 }
                 Err(e) => Err(e),
             };
-            if let Err(e) = forwarded {
-                warn!("failed to forward port: {e:#}");
+            match forwarded {
+                Ok(true) if self.outcomes.is_some() => {
+                    match external_ip(control_url.clone()).await {
+                        Ok(ip) => said = Some(ip),
+                        Err(e) => debug!("the router doesn't say its address: {e:#}"),
+                    }
+                    self.answered(Outcome::Forwarded { external_ip: said });
+                }
+                Ok(true) => {}
+                Ok(false) => self.answered(Outcome::Refused),
+                Err(e) => warn!("failed to forward port: {e:#}"),
             }
         }
     }
@@ -547,7 +668,7 @@ mod tests {
     use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
     use crate::{
-        Device, DeviceList, RootDesc, Service, ServiceList, UpnpDiscoverResponse,
+        Device, DeviceList, Outcome, RootDesc, Service, ServiceList, UpnpDiscoverResponse,
         UpnpPortForwarder, UpnpPortForwarderOptions,
     };
 
@@ -630,6 +751,89 @@ mod tests {
             crate::local_ip_to((loopback, 1900).into()).unwrap(),
             loopback
         );
+    }
+
+    /// The outcome of a search that a router answering `answer` answers.
+    async fn outcome(answer: impl Fn(&str) -> (u16, String) + Send + 'static) -> Outcome {
+        let (addr, mut posts) = router(answer);
+        let (outcomes, mut told) = unbounded_channel();
+        let mut forwarder = forwarder().with_outcomes(outcomes);
+        forwarder.local_ip = Box::new(|_| Ok([10, 0, 0, 5].into()));
+        let (tx, rx) = unbounded_channel();
+        found(&tx, addr);
+        tokio::select! {
+            _ = forwarder.forward(rx) => unreachable!(),
+            outcome = async {
+                // Asked to forward the port a second time: the first is over.
+                next_mapped_to(&mut posts, [10, 0, 0, 5].into()).await;
+                next_mapped_to(&mut posts, [10, 0, 0, 5].into()).await;
+                forwarder.searched(None);
+                told.recv().await.unwrap()
+            } => outcome,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_search_tells_what_a_router_answered() {
+        let refuses = |_: &str| (500, String::new());
+        assert_eq!(outcome(refuses).await, Outcome::Refused);
+
+        let silent = |_: &str| (200, String::new());
+        assert_eq!(
+            outcome(silent).await,
+            Outcome::Forwarded { external_ip: None }
+        );
+
+        let says = |body: &str| {
+            let ip = "<u:X><NewExternalIPAddress>100.64.0.7</NewExternalIPAddress></u:X>";
+            let asked = body.contains("GetExternalIPAddress");
+            (200, if asked { ip.into() } else { String::new() })
+        };
+        let external_ip = Some([100, 64, 0, 7].into());
+        assert_eq!(outcome(says).await, Outcome::Forwarded { external_ip });
+    }
+
+    #[tokio::test]
+    async fn the_best_answer_is_told_whichever_came_last() {
+        let (outcomes, mut told) = unbounded_channel();
+        let forwarder = forwarder().with_outcomes(outcomes);
+        let forwarded = |ip: Option<[u8; 4]>| Outcome::Forwarded {
+            external_ip: ip.map(Into::into),
+        };
+        let worst_first = [
+            Outcome::Refused,
+            forwarded(Some([100, 127, 0, 1])),
+            forwarded(None),
+            forwarded(Some([100, 128, 0, 1])),
+        ];
+        for pair in worst_first.windows(2) {
+            let best = pair[1];
+            for order in [[pair[0], best], [best, pair[0]]] {
+                order
+                    .iter()
+                    .for_each(|outcome| forwarder.answered(*outcome));
+                forwarder.searched(None);
+                assert_eq!(told.recv().await, Some(best), "{order:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_search_nothing_answers_tells_so_or_why_it_was_not_sent() {
+        use anyhow::Context;
+        use std::io::ErrorKind;
+
+        let (outcomes, mut told) = unbounded_channel();
+        let forwarder = forwarder().with_outcomes(outcomes);
+        forwarder.searched(None);
+        assert_eq!(told.recv().await, Some(Outcome::NoAnswer));
+
+        let error = Err::<(), _>(std::io::Error::from(ErrorKind::HostUnreachable))
+            .context("failed to send")
+            .unwrap_err();
+        forwarder.searched(Some(&error));
+        let blocked = Outcome::NotSent(ErrorKind::HostUnreachable);
+        assert_eq!(told.recv().await, Some(blocked));
     }
 
     #[tokio::test]
