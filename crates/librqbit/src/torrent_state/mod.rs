@@ -185,7 +185,9 @@ impl TorrentMetadata {
 pub struct ManagedTorrentShared {
     pub id: TorrentId,
     pub info_hash: Id20,
+    // What goes on at once on its drive.
     pub(crate) spawner: BlockingSpawner,
+    pub(crate) checks: Arc<tokio::sync::Semaphore>,
     pub trackers: HashSet<url::Url>,
     pub peer_id: Id20,
     pub span: tracing::Span,
@@ -397,9 +399,8 @@ impl ManagedTorrent {
                         "initialize_and_start",
                         token.clone(),
                         tasks.track_future(async move {
-                            let concurrent_init_semaphore =
-                                session.concurrent_initialize_semaphore.clone();
-                            let _permit = concurrent_init_semaphore
+                            let checks = t.shared().checks.clone();
+                            let _permit = checks
                                 .acquire()
                                 .await
                                 .context("bug: concurrent init semaphore was closed")?;

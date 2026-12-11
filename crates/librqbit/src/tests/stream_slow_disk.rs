@@ -16,7 +16,7 @@ use crate::{
         BoxStorageFactory, StorageFactory, StorageFactoryExt, TorrentStorage,
         filesystem::{FilesystemStorage, FilesystemStorageFactory},
     },
-    tests::test_util::{create_new_file_with_random_content, setup_test_logging},
+    tests::test_util::{create_new_file_with_random_content, setup_test_logging, wait_until},
 };
 
 // Files on a disk that answers no read while `disk` is locked for writing.
@@ -166,6 +166,109 @@ async fn slow_disk() -> anyhow::Result<()> {
     assert_eq!(read.join().unwrap()?, content);
 
     drop(handle);
+    session.stop().await;
+    Ok(())
+}
+
+// A drive that answers no more, with as many reads stuck on it as a session has room for and as
+// many checks, holds up no torrent on another: one is added, checked and read there.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_stuck_drive_holds_up_no_other() -> anyhow::Result<()> {
+    timeout(Duration::from_secs(60), stuck_drive())
+        .await
+        .context("test timed out")?
+}
+
+async fn stuck_drive() -> anyhow::Result<()> {
+    setup_test_logging();
+
+    let dir = tempfile::TempDir::with_prefix("rqbit_stuck_drive")?;
+    let session = Session::new_with_opts(
+        dir.path().to_owned(),
+        SessionOptions {
+            dht: None,
+            persistence: None,
+            listen: None,
+            disable_local_service_discovery: true,
+            runtime_worker_threads: Some(2),
+            concurrent_init_limit: Some(1),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let slow = Slow {
+        disk: Default::default(),
+    };
+    let add = async |name: &str, drive: &str, storage: Option<Slow>| -> anyhow::Result<_> {
+        let folder = dir.path().join(name);
+        std::fs::create_dir(&folder)?;
+        create_new_file_with_random_content(&folder.join("a"), 64 * 1024);
+        let torrent = create_torrent(
+            &folder,
+            CreateTorrentOptions::default(),
+            &BlockingSpawner::new(1),
+        )
+        .await?;
+        session
+            .add_torrent(
+                AddTorrent::TorrentFileBytes(torrent.as_bytes()?),
+                Some(AddTorrentOptions {
+                    overwrite: true,
+                    output_folder: Some(folder.to_str().unwrap().to_owned()),
+                    storage_factory: storage.map(|s| s.boxed()),
+                    drive: Some(drive.to_owned()),
+                    ..Default::default()
+                }),
+            )
+            .await?
+            .into_handle()
+            .context("into_handle()")
+    };
+    let reads = add("reads", "stuck", Some(slow.clone())).await?;
+    reads.wait_until_completed().await?;
+
+    let (held, holds) = mpsc::channel();
+    let (answers, hangs) = mpsc::channel::<()>();
+    let disk = slow.disk.clone();
+    let drive = std::thread::spawn(move || {
+        let _hangs = disk.write();
+        held.send(()).unwrap();
+        let _ = hangs.recv();
+    });
+    holds.recv()?;
+    let _checked = add("checked", "stuck", Some(slow)).await?;
+    let mut stream = reads.clone().stream(0).await?;
+    let read = tokio::spawn(async move { stream.read_to_end(&mut Vec::new()).await });
+    let room = reads.shared().spawner.semaphore();
+    wait_until(
+        || match room.available_permits() + reads.shared().checks.available_permits() {
+            0 => Ok(()),
+            left => anyhow::bail!("room for {left} more"),
+        },
+        Duration::from_secs(20),
+    )
+    .await?;
+
+    let other = timeout(Duration::from_secs(20), async {
+        let other = add("other", "other", None).await?;
+        other.wait_until_completed().await?;
+        let mut content = Vec::new();
+        other
+            .clone()
+            .stream(0)
+            .await?
+            .read_to_end(&mut content)
+            .await?;
+        assert_eq!(content, std::fs::read(dir.path().join("other/a"))?);
+        anyhow::Ok(())
+    })
+    .await;
+    assert_eq!(room.available_permits(), 0, "the drive's stuck still");
+    drop(answers);
+    drive.join().unwrap();
+    other.context("held up")??;
+    read.await??;
+
     session.stop().await;
     Ok(())
 }
