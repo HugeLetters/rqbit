@@ -17,7 +17,6 @@ use itertools::Itertools;
 use librqbit_core::Id20;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio_util::task::TaskTracker;
 use tracing::{debug, trace, warn};
 
 use super::{SerializedTorrent, SessionPersistenceStore};
@@ -32,8 +31,6 @@ pub struct JsonSessionPersistenceStore {
     db_filename: PathBuf,
     db_content: tokio::sync::RwLock<SerializedSessionDatabase>,
     spawner: BlockingSpawner,
-    // The session's: `Session::stop` waits for the `.torrent` writes in it.
-    tasks: TaskTracker,
 }
 
 impl std::fmt::Debug for JsonSessionPersistenceStore {
@@ -43,11 +40,7 @@ impl std::fmt::Debug for JsonSessionPersistenceStore {
 }
 
 impl JsonSessionPersistenceStore {
-    pub async fn new(
-        output_folder: PathBuf,
-        spawner: BlockingSpawner,
-        tasks: TaskTracker,
-    ) -> anyhow::Result<Self> {
+    pub async fn new(output_folder: PathBuf, spawner: BlockingSpawner) -> anyhow::Result<Self> {
         let db_filename = output_folder.join("session.json");
         tokio::fs::create_dir_all(&output_folder)
             .await
@@ -74,7 +67,6 @@ impl JsonSessionPersistenceStore {
             output_folder,
             db_content: tokio::sync::RwLock::new(db),
             spawner,
-            tasks,
         })
     }
 
@@ -167,23 +159,16 @@ impl JsonSessionPersistenceStore {
 
         if write_torrent_file && !torrent_bytes.is_empty() {
             let torrent_bytes_file = self.torrent_bytes_filename(&torrent.info_hash());
-            // One blocking task, which runs to its end even if this future is dropped meanwhile (an
-            // add cut short): the file is whole or not there, never truncated or part-written, and
-            // it outlasts a crash or a power cut. It's the session's task, so `Session::stop`
-            // waits for it: once that returns, the file is there or never will be.
-            let file = torrent_bytes_file.clone();
-            match self
-                .tasks
-                .spawn_blocking(move || write_atomically(&file, &torrent_bytes))
-                .await
+            // In place, so no await is in the middle of it: an add cut short (its future dropped)
+            // leaves the file whole or not there, as it is once the add is gone, and nothing
+            // writes it later. It outlasts a crash or a power cut too. Not behind the spawner's
+            // semaphore: the add holds a permit of it already, so adds at once could each wait for
+            // another's.
+            if let Err(e) = self
+                .spawner
+                .block_in_place(|| write_atomically(&torrent_bytes_file, &torrent_bytes))
             {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => {
-                    warn!(error=?e, file=?torrent_bytes_file, "error writing torrent bytes")
-                }
-                Err(e) => {
-                    warn!(error=?e, file=?torrent_bytes_file, "error writing torrent bytes")
-                }
+                warn!(error=?e, file=?torrent_bytes_file, "error writing torrent bytes")
             }
         }
 
