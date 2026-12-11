@@ -17,7 +17,7 @@ use tokio::io::{AsyncRead, AsyncSeek};
 use tokio_util::sync::PollSemaphore;
 use tracing::{debug, trace};
 
-use crate::{ManagedTorrent, file_info::FileInfo, storage::TorrentStorage};
+use crate::{ManagedTorrent, storage::TorrentStorage};
 
 use super::{ManagedTorrentHandle, TorrentMetadata};
 
@@ -220,18 +220,12 @@ impl AsyncRead for FileStream {
         let buf = &mut buf[..bytes_to_read];
 
         let start = Instant::now();
-        poll_try_io!(poll_try_io!(self.torrent.shared.spawner.block_in_place(
-            || {
-                self.torrent.with_storage_and_file(
-                    self.file_id,
-                    |files, _fi| {
-                        files.pread_exact(self.file_id, self.position, buf)?;
-                        Ok::<_, anyhow::Error>(())
-                    },
-                    &self.metadata,
-                )
-            }
-        )));
+        poll_try_io!(
+            self.torrent
+                .shared
+                .spawner
+                .block_in_place(|| self.torrent.read_exact_at(self.file_id, self.position, buf))
+        );
 
         trace!(
             buflen = buf.len(),
@@ -290,24 +284,30 @@ impl Drop for FileStream {
 }
 
 impl ManagedTorrent {
-    fn with_storage_and_file<F, R>(
-        &self,
-        file_id: usize,
-        f: F,
-        metadata: &TorrentMetadata,
-    ) -> anyhow::Result<R>
-    where
-        F: FnOnce(&dyn TorrentStorage, &FileInfo) -> R,
-    {
-        self.with_state(|s| {
-            let files = match s {
-                crate::ManagedTorrentState::Paused(p) => &*p.files,
-                crate::ManagedTorrentState::Live(l) => &*l.files,
-                s => anyhow::bail!("with_storage_and_file: invalid state: {}", s.name()),
-            };
-            let fi = metadata.file_infos.get(file_id).context("invalid file")?;
-            Ok(f(files, fi))
+    fn storage(&self) -> anyhow::Result<Arc<dyn TorrentStorage>> {
+        self.with_state(|s| match s {
+            crate::ManagedTorrentState::Paused(p) => Ok(p.files.clone()),
+            crate::ManagedTorrentState::Live(l) => Ok(l.files.clone()),
+            s => anyhow::bail!("storage: invalid state: {}", s.name()),
         })
+    }
+
+    // Reads with the state unlocked: a disk that's slow to answer would hold up everything that
+    // changes the state (a pause, a delete), and then everything that reads it.
+    fn read_exact_at(&self, file_id: usize, offset: u64, buf: &mut [u8]) -> anyhow::Result<()> {
+        let mut storage = self.storage()?;
+        loop {
+            let Err(e) = storage.pread_exact(file_id, offset, buf) else {
+                return Ok(());
+            };
+            // A pause takes the files out of their storage, which may fail the read: it's the
+            // new one's to answer.
+            let now = self.storage()?;
+            if Arc::ptr_eq(&storage, &now) {
+                return Err(e);
+            }
+            storage = now;
+        }
     }
 
     fn streams(&self) -> anyhow::Result<Arc<TorrentStreams>> {
@@ -350,11 +350,8 @@ impl ManagedTorrent {
             .metadata
             .load_full()
             .context("torrent metadata is not resolved")?;
-        let (fd_len, fd_offset) = self.with_storage_and_file(
-            file_id,
-            |_fd, fi| (fi.len, fi.offset_in_torrent),
-            &metadata,
-        )?;
+        let file_info = metadata.file_infos.get(file_id).context("invalid file")?;
+        let (fd_len, fd_offset) = (file_info.len, file_info.offset_in_torrent);
         let streams = self.streams()?;
         let blocking_permits = PollSemaphore::new(self.shared().spawner.semaphore());
         let s = FileStream {

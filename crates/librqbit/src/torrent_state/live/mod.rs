@@ -94,9 +94,10 @@ use crate::{
     piece_tracker::{AcquireRequest, AcquireResult, PieceTracker},
     session::CheckedIncomingConnection,
     session_stats::SessionStats,
+    storage::TorrentStorage,
     stream_connect::ConnectionKind,
     torrent_state::{peer::Peer, utils::atomic_inc},
-    type_aliases::{BF, FileInfos, FilePriorities, FileStorage, PeerHandle},
+    type_aliases::{BF, FileInfos, FilePriorities, PeerHandle},
 };
 
 use self::{
@@ -184,7 +185,8 @@ pub struct TorrentStateLive {
     metadata: Arc<TorrentMetadata>,
     _locked: RwLock<TorrentStateLocked>,
 
-    pub(crate) files: FileStorage,
+    // Shared with the streams reading it.
+    pub(crate) files: Arc<dyn TorrentStorage>,
 
     per_piece_locks: Vec<RwLock<()>>,
 
@@ -851,7 +853,7 @@ impl TorrentStateLive {
         Ok(TorrentStatePaused {
             shared: self.shared.clone(),
             metadata: self.metadata.clone(),
-            files: self.files.take()?,
+            files: self.files.take()?.into(),
             chunk_tracker,
             streams: self.streams.clone(),
         })

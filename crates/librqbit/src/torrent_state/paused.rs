@@ -2,7 +2,7 @@ use std::{collections::HashSet, sync::Arc};
 
 use crate::{
     chunk_tracker::{ChunkTracker, HaveNeededSelected},
-    type_aliases::FileStorage,
+    storage::TorrentStorage,
 };
 
 use super::{ManagedTorrentShared, TorrentMetadata, streaming::TorrentStreams};
@@ -10,7 +10,8 @@ use super::{ManagedTorrentShared, TorrentMetadata, streaming::TorrentStreams};
 pub struct TorrentStatePaused {
     pub(crate) shared: Arc<ManagedTorrentShared>,
     pub(crate) metadata: Arc<TorrentMetadata>,
-    pub(crate) files: FileStorage,
+    // Shared with the streams reading it.
+    pub(crate) files: Arc<dyn TorrentStorage>,
     pub(crate) chunk_tracker: ChunkTracker,
     pub(crate) streams: Arc<TorrentStreams>,
 }
