@@ -923,6 +923,10 @@ impl TorrentStateLive {
         if let Err(e) = self.files.on_piece_completed(id) {
             debug!(?id, "file storage errored in on_piece_completed(): {e:#}");
         }
+        // Whether or not it was paused meanwhile, which ends this early: the piece stays had.
+        self.streams
+            .wake_streams_on_piece_completed(id, self.metadata.lengths());
+
         let mut g = self.lock_write("on_piece_completed");
         let locked = &mut **g;
         let pieces = locked.get_pieces_mut()?;
@@ -938,9 +942,6 @@ impl TorrentStateLive {
         {
             let _remaining = pieces.update_file_have_on_piece_completed(id, idx, file_info);
         }
-
-        self.streams
-            .wake_streams_on_piece_completed(id, self.metadata.lengths());
 
         locked.unflushed_bitv_bytes += self.metadata.lengths().piece_length(id) as u64;
         if locked.unflushed_bitv_bytes >= FLUSH_BITV_EVERY_BYTES {
@@ -2008,10 +2009,12 @@ impl PeerHandler {
                 .file_ops()
                 .check_piece(chunk_info.piece_index)
                 .with_context(|| format!("error checking piece={index}"));
-            if checked.is_err()
-                && let Ok(pieces) = state.lock_write("mark_piece_not_hashed").get_pieces_mut()
-            {
-                pieces.mark_piece_not_hashed(chunk_info.piece_index);
+            // One that couldn't be read is downloaded again too: nothing else would check it.
+            if !matches!(checked, Ok(true)) {
+                if let Ok(pieces) = state.lock_write("mark_piece_broken").get_pieces_mut() {
+                    pieces.mark_piece_hash_failed(chunk_info.piece_index);
+                }
+                state.new_pieces_notify.notify_waiters();
             }
             match checked? {
                 true => {
@@ -2062,11 +2065,6 @@ impl PeerHandler {
                         ?addr,
                         "checksum for piece={} did not validate. disconnecting peer.", index
                     );
-                    state
-                        .lock_write("mark_piece_broken")
-                        .get_pieces_mut()?
-                        .mark_piece_hash_failed(chunk_info.piece_index);
-                    state.new_pieces_notify.notify_waiters();
                     anyhow::bail!("i am probably a bogus peer. dying.")
                 }
             };
