@@ -2002,11 +2002,16 @@ impl PeerHandler {
                 None => return Ok(()),
             };
 
-            match state
+            let checked = state
                 .file_ops()
                 .check_piece(chunk_info.piece_index)
-                .with_context(|| format!("error checking piece={index}"))?
+                .with_context(|| format!("error checking piece={index}"));
+            if checked.is_err()
+                && let Ok(pieces) = state.lock_write("mark_piece_not_hashed").get_pieces_mut()
             {
+                pieces.mark_piece_not_hashed(chunk_info.piece_index);
+            }
+            match checked? {
                 true => {
                     {
                         let mut g = state.lock_write("mark_piece_downloaded");

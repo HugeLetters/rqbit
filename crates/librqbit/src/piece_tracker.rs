@@ -7,6 +7,7 @@
 //! - HAVE (completed)
 //! - QUEUED (available to download)
 //! - IN_FLIGHT (currently being downloaded)
+//! - HASHING (all downloaded, its hash being checked)
 //! - NOT_NEEDED (not selected for download)
 
 use std::{
@@ -79,6 +80,9 @@ where
 pub struct PieceTracker {
     chunks: ChunkTracker,
     inflight: HashMap<ValidPieceIndex, InflightPiece>,
+    /// Pieces taken out of `inflight` whose hash is being checked: no peer is handed one, as what
+    /// it sends would be written over the checked bytes, unchecked.
+    hashing: HashSet<ValidPieceIndex>,
 }
 
 impl PieceTracker {
@@ -89,6 +93,7 @@ impl PieceTracker {
         Self {
             chunks,
             inflight: HashMap::new(),
+            hashing: HashSet::new(),
         }
     }
 
@@ -132,10 +137,11 @@ impl PieceTracker {
         }
 
         // 2. Try reserve from priority_pieces then queued pieces
-        // First check priority pieces that aren't already downloaded or in-flight
+        // First check priority pieces that aren't already downloaded, in-flight or being hashed
         for piece in &mut req.priority_pieces {
             if !self.chunks.is_piece_have(piece)
                 && !self.inflight.contains_key(&piece)
+                && !self.hashing.contains(&piece)
                 && (req.peer_has_piece)(piece)
             {
                 return self.reserve_piece(piece, req.peer);
@@ -143,14 +149,15 @@ impl PieceTracker {
         }
 
         // Then check naturally ordered queued pieces
-        // Note: iter_queued_pieces only returns pieces in queue_pieces (not in-flight)
+        // Note: iter_queued_pieces only returns pieces in queue_pieces (not in-flight). One being
+        // hashed is there too if its file was selected again meanwhile (update_only_files).
         let queued: Vec<_> = self
             .chunks
             .iter_queued_pieces(req.file_priorities, req.file_infos)
             .collect();
 
         for piece in queued {
-            if (req.peer_has_piece)(piece) {
+            if !self.hashing.contains(&piece) && (req.peer_has_piece)(piece) {
                 return self.reserve_piece(piece, req.peer);
             }
         }
@@ -223,20 +230,30 @@ impl PieceTracker {
     ///
     /// Returns download duration if piece was in-flight.
     /// Note: Does NOT mark the piece as downloaded - caller should do hash check
-    /// and then call `mark_piece_hash_ok` or `mark_piece_hash_failed`.
+    /// and then call `mark_piece_hash_ok` or `mark_piece_hash_failed`: until then nobody else
+    /// can acquire it.
     pub fn take_inflight(&mut self, piece: ValidPieceIndex) -> Option<Duration> {
         let inflight = self.inflight.remove(&piece)?;
+        self.hashing.insert(piece);
         Some(inflight.started.elapsed())
     }
 
     /// Mark piece as downloaded after successful hash verification.
     pub fn mark_piece_hash_ok(&mut self, piece: ValidPieceIndex) {
+        self.hashing.remove(&piece);
         self.chunks.mark_piece_downloaded(piece);
     }
 
     /// Mark piece as failed after hash verification failure - requeues the piece.
     pub fn mark_piece_hash_failed(&mut self, piece: ValidPieceIndex) {
+        self.hashing.remove(&piece);
         self.chunks.mark_piece_broken_if_not_have(piece);
+    }
+
+    /// The hash of a piece couldn't be checked, e.g. it couldn't be read: whether it's good isn't
+    /// known. It isn't queued, but can be acquired again.
+    pub fn mark_piece_not_hashed(&mut self, piece: ValidPieceIndex) {
+        self.hashing.remove(&piece);
     }
 
     /// Release all pieces owned by a peer (on peer death).
@@ -683,6 +700,62 @@ mod tests {
             AcquireResult::Reserved(p) => assert_eq!(p.get(), 3),
             _ => panic!("Expected Reserved(3), got {:?}", result),
         }
+    }
+
+    // A piece being hashed isn't handed out again, whether a stream asks for it first or its file
+    // is selected again meanwhile: what another peer sent would be written over it unchecked.
+    #[test]
+    fn test_piece_being_hashed_is_not_acquired() {
+        let file_infos = make_test_file_infos(1);
+        let file_priorities = make_default_file_priorities(&file_infos);
+        let mut tracker = PieceTracker::new(make_test_chunk_tracker(1));
+        let acquire = |tracker: &mut PieceTracker, id: u8, streamed: Option<ValidPieceIndex>| {
+            tracker.acquire_piece(AcquireRequest {
+                peer: peer(id),
+                peer_avg_time: None,
+                priority_pieces: streamed.into_iter(),
+                file_priorities: &file_priorities,
+                file_infos: &file_infos,
+                peer_has_piece: |_| true,
+                can_steal: |_| true,
+            })
+        };
+        let AcquireResult::Reserved(piece) = acquire(&mut tracker, 1, None) else {
+            panic!("expected Reserved");
+        };
+
+        // Its last chunk is in, its hash is being checked.
+        assert!(tracker.take_inflight(piece).is_some());
+        let again = acquire(&mut tracker, 2, Some(piece));
+        assert!(
+            matches!(again, AcquireResult::NoneAvailable),
+            "streamed: {again:?}"
+        );
+        for selected in [HashSet::new(), HashSet::from([0])] {
+            tracker.update_only_files(&file_infos, &selected).unwrap();
+        }
+        let again = acquire(&mut tracker, 2, None);
+        assert!(
+            matches!(again, AcquireResult::NoneAvailable),
+            "selected again: {again:?}"
+        );
+
+        // It didn't match: it's there to download again, first for the stream.
+        tracker.mark_piece_hash_failed(piece);
+        let again = acquire(&mut tracker, 2, Some(piece));
+        assert!(matches!(again, AcquireResult::Reserved(p) if p == piece));
+
+        // It couldn't be read: a stream may still ask for it.
+        assert!(tracker.take_inflight(piece).is_some());
+        tracker.mark_piece_not_hashed(piece);
+        let again = acquire(&mut tracker, 1, Some(piece));
+        assert!(matches!(again, AcquireResult::Reserved(p) if p == piece));
+
+        // It did: nobody needs it.
+        assert!(tracker.take_inflight(piece).is_some());
+        tracker.mark_piece_hash_ok(piece);
+        let again = acquire(&mut tracker, 1, Some(piece));
+        assert!(matches!(again, AcquireResult::NoneAvailable), "{again:?}");
     }
 
     #[test]

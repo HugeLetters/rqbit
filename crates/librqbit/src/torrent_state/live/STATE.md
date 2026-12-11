@@ -12,6 +12,7 @@ Coordinates piece download state by wrapping `ChunkTracker` and `inflight_pieces
 pub struct PieceTracker {
     chunks: ChunkTracker,
     inflight: HashMap<ValidPieceIndex, InflightPiece>,
+    hashing: HashSet<ValidPieceIndex>, // Taken out of `inflight`, hash being checked: never acquired
 }
 
 pub struct InflightPiece {
@@ -62,6 +63,7 @@ A piece is in exactly ONE of these states:
 ```
 have[piece] = true                    → COMPLETED (verified)
 inflight.contains(piece)              → IN_FLIGHT (being downloaded)
+hashing.contains(piece)               → HASHING (all downloaded, hash being checked; nobody can acquire it)
 queue_pieces[piece] = true            → QUEUED (needed, waiting)
 none of the above                     → NOT_NEEDED (deprioritized)
 ```
@@ -98,7 +100,7 @@ QUEUED → IN_FLIGHT → COMPLETED
    - If all chunks done → verify hash
 
 4. Piece completion:
-   - `PieceTracker::take_inflight(piece)` → removes from `inflight`
+   - `PieceTracker::take_inflight(piece)` → removes from `inflight`, adds to `hashing` until the check ends
    - Hash check passes: `PieceTracker::mark_piece_hash_ok(piece)` → sets `have[p] = true`
    - Hash check fails: `PieceTracker::mark_piece_hash_failed(piece)` → sets `queue_pieces[p] = true`
 
