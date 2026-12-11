@@ -244,16 +244,11 @@ impl PieceTracker {
         self.chunks.mark_piece_downloaded(piece);
     }
 
-    /// Mark piece as failed after hash verification failure - requeues the piece.
+    /// Mark piece as failed after hash verification failure, or if its hash couldn't be checked, e.g.
+    /// it couldn't be read - requeues the piece.
     pub fn mark_piece_hash_failed(&mut self, piece: ValidPieceIndex) {
         self.hashing.remove(&piece);
         self.chunks.mark_piece_broken_if_not_have(piece);
-    }
-
-    /// The hash of a piece couldn't be checked, e.g. it couldn't be read: whether it's good isn't
-    /// known. It isn't queued, but can be acquired again.
-    pub fn mark_piece_not_hashed(&mut self, piece: ValidPieceIndex) {
-        self.hashing.remove(&piece);
     }
 
     /// Release all pieces owned by a peer (on peer death).
@@ -743,12 +738,6 @@ mod tests {
         // It didn't match: it's there to download again, first for the stream.
         tracker.mark_piece_hash_failed(piece);
         let again = acquire(&mut tracker, 2, Some(piece));
-        assert!(matches!(again, AcquireResult::Reserved(p) if p == piece));
-
-        // It couldn't be read: a stream may still ask for it.
-        assert!(tracker.take_inflight(piece).is_some());
-        tracker.mark_piece_not_hashed(piece);
-        let again = acquire(&mut tracker, 1, Some(piece));
         assert!(matches!(again, AcquireResult::Reserved(p) if p == piece));
 
         // It did: nobody needs it.
