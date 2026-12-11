@@ -27,7 +27,7 @@ use crate::{
     read_buf::ReadBuf,
     session_persistence::{SessionPersistenceStore, json::JsonSessionPersistenceStore},
     session_stats::SessionStats,
-    spawn_utils::BlockingSpawner,
+    spawn_utils::{BlockingSpawner, DriveLimits, Drives},
     storage::{
         BoxStorageFactory, StorageFactoryExt, TorrentStorage, filesystem::FilesystemStorageFactory,
     },
@@ -144,7 +144,7 @@ pub struct Session {
     lsd: Option<LocalServiceDiscovery>,
 
     // Limits and throttling
-    pub(crate) concurrent_initialize_semaphore: Arc<tokio::sync::Semaphore>,
+    drives: Drives,
     pub ratelimits: Limits,
 
     pub blocklist: IpRanges,
@@ -304,6 +304,10 @@ pub struct AddTorrentOptions {
 
     #[serde(skip)]
     pub storage_factory: Option<BoxStorageFactory>,
+
+    /// Which drive the torrent's files are on, by any name: one that stops answering holds up no
+    /// torrent with another name, for up to 8 names in use. Not saved with the session.
+    pub drive: Option<String>,
 
     // Custom trackers
     pub trackers: Option<Vec<String>>,
@@ -697,10 +701,12 @@ impl Session {
             }
 
             const DEFAULT_BLOCKING_THREADS_IF_NOT_SET: usize = 8;
-            let spawner = BlockingSpawner::new(
+            let drives = Drives::new(
                 opts.runtime_worker_threads
                     .unwrap_or(DEFAULT_BLOCKING_THREADS_IF_NOT_SET),
+                opts.concurrent_init_limit.unwrap_or(3),
             );
+            let spawner = drives.of(None).spawner;
 
             let (persistence, bitv_factory) = persistence_factory(&opts, spawner.clone())
                 .await
@@ -813,9 +819,7 @@ impl Session {
                 connector: stream_connector,
                 root_span: opts.root_span,
                 stats: Arc::new(SessionStats::new()),
-                concurrent_initialize_semaphore: Arc::new(tokio::sync::Semaphore::new(
-                    opts.concurrent_init_limit.unwrap_or(3),
-                )),
+                drives,
                 udp_tracker_client,
                 ratelimits: Limits::new(opts.ratelimits),
                 ipv4_only: opts.ipv4_only,
@@ -1386,7 +1390,8 @@ impl Session {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         };
 
-        let _permit = self.spawner.semaphore().acquire_owned().await?;
+        let DriveLimits { spawner, checks } = self.drives.of(opts.drive.as_deref());
+        let _permit = spawner.semaphore().acquire_owned().await?;
 
         let (managed_torrent, metadata) = {
             let mut g = self.db.write();
@@ -1408,7 +1413,8 @@ impl Session {
                 span,
                 info_hash,
                 trackers: trackers.into_iter().collect(),
-                spawner: self.spawner.clone(),
+                spawner: spawner.clone(),
+                checks,
                 peer_id: self.peer_id,
                 storage_factory,
                 options: ManagedTorrentOptions {
@@ -1435,7 +1441,7 @@ impl Session {
                 minfo.clone(),
                 metadata.clone(),
                 only_files.clone(),
-                self.spawner
+                spawner
                     .block_in_place(|| minfo.storage_factory.create_and_init(&minfo, &metadata))?,
                 false,
             ));
