@@ -6,7 +6,7 @@ use std::{
 use anyhow::Context;
 use librqbit_dualstack_sockets::{BindOpts, TcpListener};
 use librqbit_utp::{BindDevice, UtpSocketUdp, UtpSocketUdpOpts};
-use tokio::io::AsyncWrite;
+use tokio::{io::AsyncWrite, sync::mpsc::UnboundedSender};
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 
@@ -19,6 +19,16 @@ pub(crate) struct ListenResult {
     pub addr: SocketAddr,
     pub announce_port: Option<u16>,
     pub max_pending_incoming_handshake_checks: usize,
+    pub signals: Option<UnboundedSender<ListenerSignal>>,
+}
+
+/// What tells whether peers can reach the listener ([`ListenerOptions::signals`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListenerSignal {
+    /// A connection came in from this address.
+    Accepted(SocketAddr),
+    /// What came of asking routers to forward the port.
+    PortForwarding(librqbit_upnp::Outcome),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -57,6 +67,8 @@ pub struct ListenerOptions {
     pub announce_port: Option<u16>,
     pub ipv4_only: bool,
     pub max_pending_incoming_handshake_checks: usize,
+    /// Told each [`ListenerSignal`] until the session stops.
+    pub signals: Option<UnboundedSender<ListenerSignal>>,
 }
 
 impl Default for ListenerOptions {
@@ -70,6 +82,7 @@ impl Default for ListenerOptions {
             announce_port: None,
             ipv4_only: false,
             max_pending_incoming_handshake_checks: DEFAULT_MAX_PENDING_INCOMING_HANDSHAKE_CHECKS,
+            signals: None,
         }
     }
 }
@@ -160,6 +173,7 @@ impl ListenerOptions {
             addr: listen_addr,
             enable_upnp_port_forwarding: self.enable_upnp_port_forwarding,
             max_pending_incoming_handshake_checks: self.max_pending_incoming_handshake_checks,
+            signals: self.signals,
         })
     }
 }
