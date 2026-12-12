@@ -17,14 +17,24 @@ const PIECE: usize = 16 * 1024;
 #[tokio::test(flavor = "multi_thread")]
 async fn test_pause_and_stop_save_the_pieces_verified() -> anyhow::Result<()> {
     timeout(Duration::from_secs(60), async {
-        pieces_saved_by(false).await?;
-        pieces_saved_by(true).await
+        pieces_saved_by(Ends::Pause).await?;
+        pieces_saved_by(Ends::Stop).await?;
+        pieces_saved_by(Ends::StuckPauseThenStop).await
     })
     .await
     .context("test timed out")?
 }
 
-async fn pieces_saved_by(stop: bool) -> anyhow::Result<()> {
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Ends {
+    Pause,
+    Stop,
+    // A pause while the disk the pieces are saved on doesn't answer (every permit of the session's
+    // blocking pool held) returns at once; the stop after it, once the disk answers, saves them.
+    StuckPauseThenStop,
+}
+
+async fn pieces_saved_by(ends: Ends) -> anyhow::Result<()> {
     setup_test_logging();
 
     // Files a and b of 4 pieces each; the seeder has only a's, so the leecher never finishes.
@@ -103,14 +113,25 @@ async fn pieces_saved_by(stop: bool) -> anyhow::Result<()> {
     )
     .await?;
 
-    if stop {
-        leecher.stop().await;
-    } else {
-        leecher.pause(&handle).await?;
+    match ends {
+        Ends::Pause => leecher.pause(&handle).await?,
+        Ends::Stop => leecher.stop().await,
+        Ends::StuckPauseThenStop => {
+            let semaphore = leecher.spawner().semaphore();
+            let held = semaphore
+                .clone()
+                .acquire_many_owned(semaphore.available_permits() as u32)
+                .await?;
+            timeout(Duration::from_secs(1), leecher.pause(&handle))
+                .await
+                .context("the pause waits for a disk that doesn't answer")??;
+            drop(held);
+            leecher.stop().await;
+        }
     }
     let saved = std::fs::read(state.join(format!("{:?}.bitv", torrent.info_hash())))?;
     let pieces: u32 = saved.iter().map(|b| b.count_ones()).sum();
-    assert_eq!(pieces, 4, "the pieces of a are saved (stop: {stop})");
+    assert_eq!(pieces, 4, "the pieces of a are saved ({ends:?})");
 
     leecher.stop().await;
     seeder.stop().await;
