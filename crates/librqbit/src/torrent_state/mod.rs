@@ -38,6 +38,7 @@ use tracing::trace;
 use tracing::warn;
 
 use crate::Session;
+use crate::bitv::Flushed;
 use crate::chunk_tracker::ChunkTracker;
 use crate::file_info::FileInfo;
 use crate::limits::LimitsConfig;
@@ -502,23 +503,23 @@ impl ManagedTorrent {
         self.locked.read().paused
     }
 
-    /// Pause the torrent if it's live.
-    pub(crate) fn pause(&self) -> anyhow::Result<()> {
+    /// Pause the torrent if it's live: what it returns resolves once the pieces it has are saved.
+    pub(crate) fn pause(&self) -> anyhow::Result<Flushed> {
         let mut g = self.locked.write();
         match &g.state {
             ManagedTorrentState::Live(live) => {
-                let paused = live.pause()?;
+                let (paused, flushed) = live.pause()?;
                 g.state = ManagedTorrentState::Paused(paused);
                 g.paused = true;
                 self.state_change_notify.notify_waiters();
-                Ok(())
+                Ok(flushed)
             }
             ManagedTorrentState::Initializing(init) => {
                 let init = init.clone();
                 g.paused = true;
                 init.request_pause();
                 self.state_change_notify.notify_waiters();
-                Ok(())
+                Ok(Flushed::default())
             }
             ManagedTorrentState::Paused(_) => {
                 bail!("torrent is already paused");

@@ -1121,22 +1121,30 @@ impl Session {
             .values()
             .cloned()
             .collect::<Vec<_>>();
+        let mut flushed = Vec::new();
         for torrent in torrents {
-            if let Err(e) = torrent.pause() {
-                debug!("error pausing torrent: {e:#}");
+            match torrent.pause() {
+                Ok(f) => flushed.push(f),
+                Err(e) => debug!("error pausing torrent: {e:#}"),
             }
         }
         self.cancellation_token.cancel();
-        // Cancelled tasks drop their futures the next time they are polled. Wait for that, but
-        // don't hang on one that is stuck in blocking code.
+        // Cancelled tasks drop their futures the next time they are polled. Wait for that, and for
+        // the pieces to be saved, but don't hang on one that is stuck in blocking code.
         self.tasks.close();
-        if tokio::time::timeout(Duration::from_secs(5), self.tasks.wait())
+        let ended = async {
+            for f in flushed {
+                f.wait().await;
+            }
+            self.tasks.wait().await
+        };
+        if tokio::time::timeout(Duration::from_secs(5), ended)
             .await
             .is_err()
         {
             warn!(
                 remaining = self.tasks.len(),
-                "timed out waiting for session tasks to finish"
+                "timed out waiting for the pieces to be saved and the session tasks to finish"
             );
         }
     }
@@ -1530,6 +1538,7 @@ impl Session {
                 ManagedTorrentState::Paused(p) => Some(p.files),
                 ManagedTorrentState::Live(l) => l
                     .pause()
+                    .map(|(paused, _)| paused)
                     // inspect_err not available in 1.75
                     .map_err(|e| {
                         warn!(?id, "error pausing torrent: {e:#}");
@@ -1676,8 +1685,18 @@ impl Session {
         }
     }
 
+    /// Pauses the torrent, once the pieces it has are saved, or 5 s on a disk that doesn't answer.
     pub async fn pause(&self, handle: &ManagedTorrentHandle) -> anyhow::Result<()> {
-        handle.pause()?;
+        let flushed = handle.pause()?;
+        if tokio::time::timeout(Duration::from_secs(5), flushed.wait())
+            .await
+            .is_err()
+        {
+            warn!(
+                id = handle.id(),
+                "timed out waiting for the pieces to be saved"
+            );
+        }
         self.try_update_persistence_metadata(handle).await;
         Ok(())
     }
