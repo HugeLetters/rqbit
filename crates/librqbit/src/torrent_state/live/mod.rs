@@ -85,6 +85,7 @@ use tracing::{Instrument, debug, debug_span, error, info, trace, warn};
 
 use crate::{
     Error,
+    bitv::Flushed,
     chunk_tracker::{ChunkMarkingResult, ChunkTracker, HaveNeededSelected},
     file_ops::FileOps,
     limits::Limits,
@@ -835,7 +836,8 @@ impl TorrentStateLive {
         self.finished_notify.notified().await;
     }
 
-    pub fn pause(&self) -> anyhow::Result<TorrentStatePaused> {
+    /// Pauses it, and saves the pieces it has: what it returns resolves once they're saved.
+    pub(crate) fn pause(&self) -> anyhow::Result<(TorrentStatePaused, Flushed)> {
         self.cancellation_token.cancel();
 
         let mut g = self.lock_write("pause");
@@ -848,15 +850,24 @@ impl TorrentStateLive {
             .take()
             .context("bug: pausing already paused torrent")?;
         // into_chunks() will requeue any in-flight pieces
-        let chunk_tracker = piece_tracker.into_chunks();
+        let mut chunk_tracker = piece_tracker.into_chunks();
+        // Even with nothing verified since the last flush, as that one may not be written yet.
+        let flushed = chunk_tracker
+            .get_have_pieces_mut()
+            .flush_waitable()
+            .unwrap_or_else(|e| {
+                warn!(id=?self.shared.id, info_hash = ?self.shared.info_hash, "error flushing bitfield: {e:#}");
+                Flushed::default()
+            });
 
-        Ok(TorrentStatePaused {
+        let paused = TorrentStatePaused {
             shared: self.shared.clone(),
             metadata: self.metadata.clone(),
             files: self.files.take()?.into(),
             chunk_tracker,
             streams: self.streams.clone(),
-        })
+        };
+        Ok((paused, flushed))
     }
 
     fn on_fatal_error(&self, e: anyhow::Error) -> anyhow::Result<()> {
