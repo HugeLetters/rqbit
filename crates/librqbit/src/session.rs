@@ -1123,10 +1123,11 @@ impl Session {
             .collect::<Vec<_>>();
         let mut flushed = Vec::new();
         for torrent in torrents {
-            match torrent.pause() {
-                Ok(f) => flushed.push(f),
-                Err(e) => debug!("error pausing torrent: {e:#}"),
-            }
+            // One paused already saves again, as its last save may not be written yet.
+            flushed.push(torrent.pause().unwrap_or_else(|e| {
+                debug!("error pausing torrent: {e:#}");
+                torrent.save_paused()
+            }));
         }
         self.cancellation_token.cancel();
         // Cancelled tasks drop their futures the next time they are polled. Wait for that, and for
@@ -1690,18 +1691,9 @@ impl Session {
         }
     }
 
-    /// Pauses the torrent, once the pieces it has are saved, or 5 s on a disk that doesn't answer.
+    /// Pauses the torrent, and saves the pieces it has without waiting for the disk: `stop` waits.
     pub async fn pause(&self, handle: &ManagedTorrentHandle) -> anyhow::Result<()> {
-        let flushed = handle.pause()?;
-        if tokio::time::timeout(Duration::from_secs(5), flushed.wait())
-            .await
-            .is_err()
-        {
-            warn!(
-                id = handle.id(),
-                "timed out waiting for the pieces to be saved"
-            );
-        }
+        handle.pause()?;
         self.try_update_persistence_metadata(handle).await;
         Ok(())
     }

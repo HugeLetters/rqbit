@@ -531,6 +531,22 @@ impl ManagedTorrent {
         }
     }
 
+    /// Saves the pieces a paused torrent has: what it returns resolves once they're written.
+    pub(crate) fn save_paused(&self) -> Flushed {
+        let mut g = self.locked.write();
+        let ManagedTorrentState::Paused(paused) = &mut g.state else {
+            return Flushed::default();
+        };
+        paused
+            .chunk_tracker
+            .get_have_pieces_mut()
+            .flush_waitable()
+            .unwrap_or_else(|e| {
+                warn!(id = self.shared.id, "error flushing bitfield: {e:#}");
+                Flushed::default()
+            })
+    }
+
     /// Get stats.
     pub fn stats(&self) -> TorrentStats {
         use stats::TorrentStatsState as S;
