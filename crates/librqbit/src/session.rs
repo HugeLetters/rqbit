@@ -1149,6 +1149,11 @@ impl Session {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn spawner(&self) -> &BlockingSpawner {
+        &self.spawner
+    }
+
     /// Run a callback given the currently managed torrents.
     pub fn with_torrents<R>(
         &self,
