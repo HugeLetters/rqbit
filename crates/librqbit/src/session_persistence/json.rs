@@ -162,8 +162,7 @@ impl JsonSessionPersistenceStore {
             // In place, so no await is in the middle of it: an add cut short (its future dropped)
             // leaves the file whole or not there, as it is once the add is gone, and nothing
             // writes it later. It outlasts a crash or a power cut too. Not behind the spawner's
-            // semaphore: the add holds a permit of it already, so adds at once could each wait for
-            // another's.
+            // semaphore: reads that hang on a drive can keep every permit for good.
             if let Err(e) = self
                 .spawner
                 .block_in_place(|| write_atomically(&torrent_bytes_file, &torrent_bytes))
