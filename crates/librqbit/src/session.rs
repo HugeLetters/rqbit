@@ -1404,8 +1404,9 @@ impl Session {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         };
 
+        // The add takes none of the drive's places: reads that hang can keep all of them for good,
+        // and what waits for an add would hang with it. The check that follows takes its own.
         let DriveLimits { spawner, checks } = self.drives.of(opts.drive.as_deref());
-        let _permit = spawner.semaphore().acquire_owned().await?;
 
         let (managed_torrent, metadata) = {
             let mut g = self.db.write();

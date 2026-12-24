@@ -171,7 +171,8 @@ async fn slow_disk() -> anyhow::Result<()> {
 }
 
 // A drive that answers no more, with as many reads stuck on it as a session has room for and as
-// many checks, holds up no torrent on another: one is added, checked and read there.
+// many checks, holds up no add on it, and no torrent on another: one is added, checked and read
+// there.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_a_stuck_drive_holds_up_no_other() -> anyhow::Result<()> {
     timeout(Duration::from_secs(60), stuck_drive())
@@ -236,7 +237,7 @@ async fn stuck_drive() -> anyhow::Result<()> {
         let _ = hangs.recv();
     });
     holds.recv()?;
-    let _checked = add("checked", "stuck", Some(slow)).await?;
+    let _checked = add("checked", "stuck", Some(slow.clone())).await?;
     let mut stream = reads.clone().stream(0).await?;
     let read = tokio::spawn(async move { stream.read_to_end(&mut Vec::new()).await });
     let room = reads.shared().spawner.semaphore();
@@ -248,6 +249,12 @@ async fn stuck_drive() -> anyhow::Result<()> {
         Duration::from_secs(20),
     )
     .await?;
+    timeout(
+        Duration::from_secs(20),
+        add("added", "stuck", Some(slow.clone())),
+    )
+    .await
+    .context("the add waits for a place")??;
 
     let other = timeout(Duration::from_secs(20), async {
         let other = add("other", "other", None).await?;
