@@ -1,3 +1,4 @@
+mod accept_errors;
 mod bitv_on_pause;
 mod e2e;
 mod e2e_another_local_client;

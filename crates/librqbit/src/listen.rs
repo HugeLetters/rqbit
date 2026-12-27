@@ -8,7 +8,7 @@ use librqbit_dualstack_sockets::{BindOpts, TcpListener};
 use librqbit_utp::{BindDevice, UtpSocketUdp, UtpSocketUdpOpts};
 use tokio::{io::AsyncWrite, sync::mpsc::UnboundedSender};
 use tokio_util::sync::CancellationToken;
-use tracing::info;
+use tracing::{debug, info};
 
 use crate::{stream_connect::ConnectionKind, vectored_traits::AsyncReadVectored};
 
@@ -192,6 +192,20 @@ pub(crate) trait Accept {
     )>;
 }
 
+/// Whether `accept` failed for the one connection it took off the queue, so the next can be
+/// accepted at once. Each such error leaves the queue one shorter: going on can't spin.
+fn connection_is_gone(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    match e.kind() {
+        ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset => true,
+        // On macOS a connection reset before it's accepted comes with no address, for a listener
+        // on IPv6, and mio makes this of it, with no OS error. The OS's own (EINVAL) is another:
+        // the socket doesn't listen (any more), and each accept would fail at once.
+        ErrorKind::InvalidInput => e.raw_os_error().is_none(),
+        _ => false,
+    }
+}
+
 impl Accept for TcpListener {
     const KIND: ConnectionKind = ConnectionKind::Tcp;
     async fn accept(
@@ -203,7 +217,14 @@ impl Accept for TcpListener {
             impl AsyncWrite + Send + 'static,
         ),
     )> {
-        let (stream, addr) = self.accept().await.context("error accepting TCP")?;
+        let (stream, addr) = loop {
+            match self.accept().await {
+                Err(e) if connection_is_gone(&e) => {
+                    debug!("a TCP connection was gone before it was accepted: {e:#}")
+                }
+                r => break r.context("error accepting TCP")?,
+            }
+        };
         let (read, write) = stream.into_split();
         Ok((addr, (read, write)))
     }
@@ -224,5 +245,34 @@ impl Accept for Arc<UtpSocketUdp> {
         let addr = stream.remote_addr();
         let (read, write) = stream.split();
         Ok((addr, (read, write)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Error, ErrorKind};
+
+    use super::connection_is_gone;
+
+    #[test]
+    fn only_an_error_of_one_connection_is_gone_past() {
+        for kind in [
+            ErrorKind::InvalidInput,
+            ErrorKind::ConnectionAborted,
+            ErrorKind::ConnectionReset,
+        ] {
+            assert!(connection_is_gone(&kind.into()), "{kind}");
+        }
+        assert!(!connection_is_gone(&ErrorKind::Other.into()));
+        #[cfg(unix)]
+        for (code, gone) in [
+            (nix::libc::ECONNABORTED, true),
+            (nix::libc::EINVAL, false),
+            (nix::libc::EMFILE, false),
+            (nix::libc::ENFILE, false),
+        ] {
+            let e = Error::from_raw_os_error(code);
+            assert_eq!(connection_is_gone(&e), gone, "{e}");
+        }
     }
 }

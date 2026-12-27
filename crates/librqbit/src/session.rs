@@ -1007,10 +1007,15 @@ impl Session {
         let mut futs = FuturesUnordered::new();
         let session = Arc::downgrade(&self);
         drop(self);
+        let mut accept_from = tokio::time::Instant::now();
 
         loop {
             tokio::select! {
-                r = l.accept(), if futs.len() < max_pending_incoming_handshake_checks => {
+                // Made anew each time round, so the handshakes under way go on during a pause.
+                r = async {
+                    tokio::time::sleep_until(accept_from).await;
+                    l.accept().await
+                }, if futs.len() < max_pending_incoming_handshake_checks => {
                     match r {
                         Ok((addr, (read, write))) => {
                             trace!("accepted connection from {addr}");
@@ -1032,12 +1037,13 @@ impl Session {
                             warn!("error accepting: {e:#}");
                             // Whatever is the reason, ensure we are not stuck trying to
                             // accept indefinitely.
-                            tokio::time::sleep(Duration::from_secs(10)).await;
-                            continue
+                            accept_from = tokio::time::Instant::now() + Duration::from_secs(10);
                         }
                     }
                 },
-                Some(Ok((live, checked))) = futs.next(), if !futs.is_empty() => {
+                Some(checked) = futs.next(), if !futs.is_empty() => {
+                    // Not in the pattern: a mismatch would leave the others waiting for the next accept.
+                    let Ok((live, checked)) = checked else { continue };
                     let (addr, kind) = (checked.addr, checked.kind);
                     if let Err(e) = live.add_incoming_peer(checked) {
                         warn!(?addr, ?kind, "error handing over incoming connection: {e:#}");
@@ -1898,11 +1904,19 @@ impl tracker_comms::TorrentStatsProvider for PeerRxTorrentInfo {
 
 #[cfg(test)]
 mod tests {
+    use std::{net::SocketAddr, time::Duration};
+
     use buffers::ByteBuf;
     use itertools::Itertools;
     use librqbit_core::torrent_metainfo::{TorrentMetaV1, torrent_from_bytes};
+    use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-    use super::{is_bare_info_hash, torrent_file_from_info_bytes};
+    use super::{Session, SessionOptions, is_bare_info_hash, torrent_file_from_info_bytes};
+    use crate::{
+        listen::Accept,
+        stream_connect::ConnectionKind,
+        vectored_traits::{AsyncReadVectored, AsyncReadVectoredIntoCompat},
+    };
 
     #[test]
     fn test_is_bare_info_hash() {
@@ -1941,5 +1955,80 @@ mod tests {
         assert_eq!(parsed.info_hash, generated_parsed.info_hash);
         assert_eq!(parsed.info, generated_parsed.info);
         assert_eq!(parsed_trackers, get_trackers(&generated_parsed));
+    }
+
+    /// Hands out these in turn, then nothing.
+    struct Accepts(
+        tokio::sync::Mutex<std::collections::VecDeque<anyhow::Result<tokio::io::DuplexStream>>>,
+    );
+
+    impl Accept for Accepts {
+        const KIND: ConnectionKind = ConnectionKind::Tcp;
+        async fn accept(
+            &self,
+        ) -> anyhow::Result<(
+            SocketAddr,
+            (
+                impl AsyncReadVectored + Send + 'static,
+                impl AsyncWrite + Unpin + Send + 'static,
+            ),
+        )> {
+            let Some(next) = self.0.lock().await.pop_front() else {
+                return std::future::pending().await;
+            };
+            let (read, write) = tokio::io::split(next?);
+            let addr = SocketAddr::from(([127, 0, 0, 1], 1));
+            Ok((addr, (read.into_vectored_compat(), write)))
+        }
+    }
+
+    /// Resolves once the session has looked at the peer's handshake and let the peer go.
+    async fn let_go(peer: &mut tokio::io::DuplexStream) {
+        // For a torrent the session doesn't have.
+        let mut hello = b"\x13BitTorrent protocol".to_vec();
+        hello.extend([7; 48]);
+        peer.write_all(&hello).await.unwrap();
+        assert_eq!(peer.read(&mut [0; 100]).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn handshakes_go_on_while_accepting_is_paused_after_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = Session::new_with_opts(
+            dir.path().to_owned(),
+            SessionOptions {
+                dht: None,
+                disable_trackers: true,
+                disable_local_service_discovery: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        tokio::time::pause();
+        let started = tokio::time::Instant::now();
+        let (mut first, a) = tokio::io::duplex(1024);
+        let (mut second, b) = tokio::io::duplex(1024);
+        let (mut third, c) = tokio::io::duplex(1024);
+        let accepts = Accepts(tokio::sync::Mutex::new(
+            [
+                Ok(a),
+                Ok(b),
+                Err(anyhow::anyhow!("too many open files")),
+                Ok(c),
+            ]
+            .into(),
+        ));
+        let listener = tokio::spawn(session.clone().task_listener(accepts, 10, None));
+
+        // One after the other: a handshake that failed mustn't hold up the next.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let_go(&mut first).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let_go(&mut second).await;
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let_go(&mut third).await;
+        assert!(started.elapsed() >= Duration::from_secs(10));
+        listener.abort();
     }
 }
