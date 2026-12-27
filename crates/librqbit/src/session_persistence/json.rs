@@ -3,7 +3,7 @@ use std::{any::TypeId, collections::HashMap, path::PathBuf};
 use crate::{
     api::TorrentIdOrHash,
     bitv::{BitV, DiskBackedBitV},
-    bitv_factory::BitVFactory,
+    bitv_factory::{BitVFactory, CheckStop},
     session::TorrentId,
     spawn_utils::BlockingSpawner,
     storage::filesystem::FilesystemStorageFactory,
@@ -196,35 +196,37 @@ impl BitVFactory for JsonSessionPersistenceStore {
         }
     }
 
-    async fn clear(&self, id: TorrentIdOrHash) -> anyhow::Result<()> {
+    async fn clear(&self, id: TorrentIdOrHash, stop: &CheckStop) -> anyhow::Result<()> {
         let h = self.to_hash(id).await?;
         let filename = self.bitv_filename(&h);
-        tokio::fs::remove_file(&filename)
-            .await
-            .with_context(|| format!("error removing {filename:?}"))
+        stop.unless_asked(|| {
+            self.spawner
+                .block_in_place(|| Ok(std::fs::remove_file(&filename)?))
+        })
+        .await
+        .with_context(|| format!("error removing {filename:?}"))
     }
 
     async fn store_initial_check(
         &self,
         id: TorrentIdOrHash,
         b: BF,
+        stop: &CheckStop,
     ) -> anyhow::Result<Box<dyn BitV>> {
         let h = self.to_hash(id).await?;
         let filename = self.bitv_filename(&h);
         let tmp_filename = format!("{}.tmp", filename.to_str().context("bug")?);
-        let mut dst = tokio::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp_filename)
-            .await
-            .with_context(|| format!("error opening {filename:?}"))?;
-        tokio::io::copy(&mut b.as_raw_slice(), &mut dst)
-            .await
-            .context("error writing bitslice to {filename:?}")?;
-        tokio::fs::rename(&tmp_filename, &filename)
-            .await
-            .with_context(|| format!("error renaming {tmp_filename:?} to {filename:?}"))?;
+        // In place, no await in it: the torrent's delete waits for it, and a session's stop does, and
+        // none begins after. Not behind the spawner's semaphore, as in `update_db`.
+        stop.unless_asked(|| {
+            self.spawner.block_in_place(|| {
+                std::fs::write(&tmp_filename, b.as_raw_slice())
+                    .with_context(|| format!("error writing {tmp_filename:?}"))?;
+                std::fs::rename(&tmp_filename, &filename)
+                    .with_context(|| format!("error renaming {tmp_filename:?} to {filename:?}"))
+            })
+        })
+        .await?;
         trace!(?filename, "stored initial check bitfield");
         Ok(DiskBackedBitV::new(filename.clone(), self.spawner.clone())
             .await

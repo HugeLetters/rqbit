@@ -1,8 +1,12 @@
 use std::path::PathBuf;
 
 use crate::{
-    api::TorrentIdOrHash, bitv::BitV, bitv_factory::BitVFactory, session::TorrentId,
-    torrent_state::ManagedTorrentHandle, type_aliases::BF,
+    api::TorrentIdOrHash,
+    bitv::BitV,
+    bitv_factory::{BitVFactory, CheckStop},
+    session::TorrentId,
+    torrent_state::ManagedTorrentHandle,
+    type_aliases::BF,
 };
 use anyhow::Context;
 use futures::{StreamExt, stream::BoxStream};
@@ -309,6 +313,7 @@ impl BitVFactory for PostgresSessionStorage {
         &self,
         id: TorrentIdOrHash,
         b: BF,
+        _stop: &CheckStop,
     ) -> anyhow::Result<Box<dyn BitV>> {
         let mut bf = PgBitfield {
             torrent_id: id,
@@ -319,7 +324,7 @@ impl BitVFactory for PostgresSessionStorage {
         Ok(bf.into_dyn())
     }
 
-    async fn clear(&self, id: TorrentIdOrHash) -> anyhow::Result<()> {
+    async fn clear(&self, id: TorrentIdOrHash, _stop: &CheckStop) -> anyhow::Result<()> {
         macro_rules! exec {
             ($q:expr, $v:expr) => {
                 sqlx::query($q)

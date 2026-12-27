@@ -15,7 +15,7 @@ use tracing::{info, trace, warn};
 use crate::{
     api::TorrentIdOrHash,
     bitv::BitV,
-    bitv_factory::BitVFactory,
+    bitv_factory::{BitVFactory, CheckStop},
     chunk_tracker::{ChunkTracker, compute_selected_pieces},
     file_ops::FileOps,
     type_aliases::{BF, FileStorage},
@@ -31,7 +31,7 @@ pub struct TorrentStateInitializing {
     pub(crate) metadata: Arc<TorrentMetadata>,
     pub(crate) only_files: Option<Vec<usize>>,
     pub(crate) checked_bytes: AtomicU64,
-    pause_requested: AtomicBool,
+    stop: CheckStop,
     check_running: AtomicBool,
     previously_errored: bool,
 }
@@ -50,7 +50,7 @@ impl TorrentStateInitializing {
             only_files,
             files,
             checked_bytes: AtomicU64::new(0),
-            pause_requested: AtomicBool::new(false),
+            stop: CheckStop::default(),
             check_running: AtomicBool::new(false),
             previously_errored,
         }
@@ -62,15 +62,21 @@ impl TorrentStateInitializing {
     }
 
     pub(crate) fn request_pause(&self) {
-        self.pause_requested.store(true, Ordering::Relaxed);
+        self.stop.ask();
+    }
+
+    /// Waits for a save of what the check found, if one is under way: once this returns after
+    /// [`Self::request_pause`], there's none.
+    pub(crate) async fn saved(&self) {
+        self.stop.saved().await;
     }
 
     pub(crate) fn clear_pause_request(&self) {
-        self.pause_requested.store(false, Ordering::Relaxed);
+        self.stop.withdraw();
     }
 
     pub(crate) fn is_pause_requested(&self) -> bool {
-        self.pause_requested.load(Ordering::Relaxed)
+        self.stop.is_asked()
     }
 
     pub(crate) fn try_start_check(&self) -> bool {
@@ -177,7 +183,7 @@ impl TorrentStateInitializing {
                 info_hash = ?self.shared.info_hash,
                 "data corrupted, ignoring fastresume data"
             );
-            if let Err(e) = bitv_factory.clear(self.shared.id.into()).await {
+            if let Err(e) = bitv_factory.clear(self.shared.id.into(), &self.stop).await {
                 warn!(id=?self.shared.id, info_hash = ?self.shared.info_hash, "error clearing bitfield: {e:#}");
             }
             self.checked_bytes.store(0, Ordering::Relaxed);
@@ -197,7 +203,7 @@ impl TorrentStateInitializing {
             .bitv_factory
             .clone();
         let have_pieces = if self.previously_errored {
-            if let Err(e) = bitv_factory.clear(id).await {
+            if let Err(e) = bitv_factory.clear(id, &self.stop).await {
                 warn!(id=?self.shared.id, info_hash = ?self.shared.info_hash, error=?e, "error clearing bitfield");
             }
             None
@@ -219,7 +225,7 @@ impl TorrentStateInitializing {
                     .spawner
                     .block_in_place_with_semaphore(|| {
                         FileOps::new(&self.metadata.info, &self.files, &self.metadata.file_infos)
-                            .initial_check(&self.checked_bytes, &self.pause_requested)
+                            .initial_check(&self.checked_bytes, self.stop.asked())
                     })
                     .await?;
                 // The last read may have taken long: the torrent may have been removed meanwhile, and
@@ -228,7 +234,7 @@ impl TorrentStateInitializing {
                     bail!("initial check paused");
                 }
                 bitv_factory
-                    .store_initial_check(id, have_pieces)
+                    .store_initial_check(id, have_pieces, &self.stop)
                     .await
                     .context("error storing initial check bitfield")?
             }

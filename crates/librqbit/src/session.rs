@@ -1539,6 +1539,10 @@ impl Session {
             .remove(&id)
             .with_context(|| format!("torrent with id {id} did not exist"))?;
 
+        let checking = removed.with_state(|s| match s {
+            ManagedTorrentState::Initializing(init) => Some(init.clone()),
+            _ => None,
+        });
         if let Err(e) = removed.pause() {
             debug!("error pausing torrent before deletion: {e:#}")
         }
@@ -1569,6 +1573,11 @@ impl Session {
                     .create(removed.shared(), &metadata)
                     .map(Into::into)
             });
+
+        // What its check found is saved by now or never will be: the torrent may be added again.
+        if let Some(init) = checking {
+            init.saved().await;
+        }
 
         if let Some(p) = self.persistence.as_ref() {
             if let Err(e) = p.delete(id).await {

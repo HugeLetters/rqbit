@@ -1,5 +1,7 @@
 mod accept_errors;
 mod bitv_on_pause;
+#[cfg(unix)]
+mod check_save;
 mod e2e;
 mod e2e_another_local_client;
 mod e2e_padded_files;
