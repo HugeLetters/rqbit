@@ -211,7 +211,7 @@ pub async fn wait_until_i_am_the_last_task() -> anyhow::Result<()> {
             }
             Ok(())
         },
-        // This needs to be higher than the timeout the tasks print "still running"
+        // This needs to be higher than the 5 s after which the peer adder looks whether its torrent is live
         Duration::from_secs(15),
     )
     .await
