@@ -978,10 +978,13 @@ impl TorrentStateLive {
         Ok(())
     }
 
-    fn disconnect_all_peers_that_have_full_torrent(&self) {
+    pub(crate) fn disconnect_all_peers_that_have_full_torrent(&self) {
         for mut pe in self.peers.states.iter_mut() {
             if let PeerState::Live(l) = pe.value().get_state()
                 && l.has_full_torrent(self.lengths.total_pieces() as usize)
+                // More may be selected meanwhile. Asked with the peer locked: a reconnect that
+                // comes after finds it not needed.
+                && self.is_finished_and_no_active_streams()
             {
                 let prev = pe.value_mut().set_not_needed(&self.peers);
                 let _ = prev
@@ -1365,56 +1368,44 @@ impl PeerHandler {
                 return Ok(());
             }
         };
-        let prev = pe.value_mut().take_state(peers);
-
-        match prev {
-            PeerState::Connecting(_) => {}
-            PeerState::Live(live) => {
-                let mut g = self.state.lock_write("mark_chunk_requests_canceled");
-
-                // Release all pieces owned by this peer (fixes the bug where pieces
-                // could be in both queue_pieces AND inflight_pieces after peer death)
-                let released = g.get_pieces_mut()?.release_pieces_owned_by(self.addr);
-                if released > 0 {
-                    trace!(
-                        "peer dead, released {} in-flight pieces back to queue",
-                        released
-                    );
-                }
-
-                // Also handle any active chunk-level inflight requests.
-                let mut had_inflight = false;
-                for req in live.inflight_requests() {
-                    had_inflight = true;
-                    trace!(
-                        "peer dead, marking chunk request cancelled, index={}, chunk={}",
-                        req.piece_index.get(),
-                        req.chunk_index
-                    );
-                }
-
-                if released > 0 || had_inflight {
-                    self.state.new_pieces_notify.notify_waiters();
-                }
-            }
-            PeerState::NotNeeded => {
-                // Restore it as std::mem::take() replaced it above.
-                pe.value_mut().set_state(PeerState::NotNeeded, peers);
-                return Ok(());
-            }
-            s @ PeerState::Queued | s @ PeerState::Dead => {
-                warn!(
-                    id = self.state.shared.id,
-                    info_hash = ?self.state.shared.info_hash,
-                    addr = ?handle,
-                    "bug: peer was in a wrong state {s:?}, ignoring it forever"
-                );
-                // Prevent deadlocks.
-                drop(pe);
-                self.state.peers.drop_peer(handle);
-                return Ok(());
-            }
+        // It ends only its own entry: the peer may be not needed since, or be reconnected already.
+        let tx = match pe.value().get_state() {
+            PeerState::Connecting(tx) => tx,
+            PeerState::Live(live) => &live.tx,
+            PeerState::Queued | PeerState::Dead | PeerState::NotNeeded => return Ok(()),
         };
+        if !tx.same_channel(&self.tx) {
+            return Ok(());
+        }
+
+        if let PeerState::Live(live) = pe.value_mut().take_state(peers) {
+            let mut g = self.state.lock_write("mark_chunk_requests_canceled");
+
+            // Release all pieces owned by this peer (fixes the bug where pieces
+            // could be in both queue_pieces AND inflight_pieces after peer death)
+            let released = g.get_pieces_mut()?.release_pieces_owned_by(self.addr);
+            if released > 0 {
+                trace!(
+                    "peer dead, released {} in-flight pieces back to queue",
+                    released
+                );
+            }
+
+            // Also handle any active chunk-level inflight requests.
+            let mut had_inflight = false;
+            for req in live.inflight_requests() {
+                had_inflight = true;
+                trace!(
+                    "peer dead, marking chunk request cancelled, index={}, chunk={}",
+                    req.piece_index.get(),
+                    req.chunk_index
+                );
+            }
+
+            if released > 0 || had_inflight {
+                self.state.new_pieces_notify.notify_waiters();
+            }
+        }
 
         let _error = match error {
             Some(e) => e,

@@ -47,6 +47,18 @@ impl Faults {
         self.changed.notify_all();
     }
 
+    // Once a piece is held.
+    async fn held(&self) -> anyhow::Result<()> {
+        wait_until(
+            || match self.had.lock().holding {
+                true => Ok(()),
+                false => bail!("no piece had"),
+            },
+            Duration::from_secs(30),
+        )
+        .await
+    }
+
     fn piece_had(&self) {
         let mut had = self.had.lock();
         while had.hold {
@@ -155,12 +167,14 @@ struct Swarm {
     peers: Vec<SocketAddr>,
 }
 
-// Seeders of one file of a few pieces.
-async fn swarm(seeders: usize) -> anyhow::Result<Swarm> {
+// Seeders of files of so many pieces each.
+async fn swarm(seeders: usize, files: &[usize]) -> anyhow::Result<Swarm> {
     let dir = tempfile::TempDir::with_prefix("rqbit_stream_faults")?;
     let seed = dir.path().join("seed");
     std::fs::create_dir(&seed)?;
-    create_new_file_with_random_content(&seed.join("a"), 64 * 1024);
+    for (n, pieces) in files.iter().enumerate() {
+        create_new_file_with_random_content(&seed.join(n.to_string()), pieces * 16 * 1024);
+    }
     let options = CreateTorrentOptions {
         piece_length: Some(16 * 1024),
         ..Default::default()
@@ -189,7 +203,7 @@ async fn swarm(seeders: usize) -> anyhow::Result<Swarm> {
         sessions.push(seeder);
     }
     Ok(Swarm {
-        content: std::fs::read(seed.join("a"))?,
+        content: std::fs::read(seed.join("0"))?,
         dir,
         torrent,
         _seeders: sessions,
@@ -202,6 +216,7 @@ impl Swarm {
     async fn leecher(
         &self,
         faults: &Arc<Faults>,
+        peer_limit: Option<usize>,
     ) -> anyhow::Result<(Arc<Session>, ManagedTorrentHandle)> {
         let to = self.dir.path().join("leech");
         let session = session(&to, false).await?;
@@ -210,6 +225,7 @@ impl Swarm {
                 AddTorrent::TorrentFileBytes(self.torrent.clone()),
                 Some(AddTorrentOptions {
                     paused: true,
+                    peer_limit,
                     storage_factory: Some(Faulty(faults.clone()).boxed()),
                     ..Default::default()
                 }),
@@ -241,9 +257,9 @@ impl Swarm {
 async fn test_piece_that_could_not_be_read_is_downloaded_again() -> anyhow::Result<()> {
     setup_test_logging();
     timeout(Duration::from_secs(60), async {
-        let swarm = swarm(2).await?;
+        let swarm = swarm(2, &[4]).await?;
         let faults = Arc::new(Faults::default());
-        let (session, handle) = swarm.leecher(&faults).await?;
+        let (session, handle) = swarm.leecher(&faults, None).await?;
         faults.read.store(true, Ordering::SeqCst);
         swarm.start(&session, &handle).await?;
         handle.wait_until_completed().await?;
@@ -260,9 +276,9 @@ async fn test_piece_that_could_not_be_read_is_downloaded_again() -> anyhow::Resu
 async fn test_pause_as_a_piece_is_had_wakes_its_stream() -> anyhow::Result<()> {
     setup_test_logging();
     timeout(Duration::from_secs(60), async {
-        let swarm = swarm(1).await?;
+        let swarm = swarm(1, &[4]).await?;
         let faults = Arc::new(Faults::default());
-        let (session, handle) = swarm.leecher(&faults).await?;
+        let (session, handle) = swarm.leecher(&faults, None).await?;
         let mut stream = handle.clone().stream(0).await?;
         let mut first = vec![0; 16 * 1024];
         // It waits for the piece.
@@ -274,14 +290,7 @@ async fn test_pause_as_a_piece_is_had_wakes_its_stream() -> anyhow::Result<()> {
         });
         faults.hold(true);
         swarm.start(&session, &handle).await?;
-        wait_until(
-            || match faults.had.lock().holding {
-                true => Ok(()),
-                false => bail!("no piece had"),
-            },
-            Duration::from_secs(30),
-        )
-        .await?;
+        faults.held().await?;
         handle.pause()?;
         faults.hold(false);
         let read = timeout(Duration::from_secs(20), &mut read)
@@ -293,4 +302,84 @@ async fn test_pause_as_a_piece_is_had_wakes_its_stream() -> anyhow::Result<()> {
     })
     .await
     .context("test timed out")?
+}
+
+// The only peer, which has all of the torrent, as the file selected is whole and another is selected
+// just then. `Faults` holds the peer's connection, so each order of the two is certain.
+async fn select_more_as_it_finishes(
+    peer_limit: usize,
+    then: impl AsyncFnOnce(&Arc<Session>, &ManagedTorrentHandle) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    setup_test_logging();
+    timeout(Duration::from_secs(60), async {
+        let swarm = swarm(1, &[1, 4]).await?;
+        let faults = Arc::new(Faults::default());
+        let (session, handle) = swarm.leecher(&faults, Some(peer_limit)).await?;
+        session.update_only_files(&handle, &[0].into()).await?;
+        faults.hold(true);
+        swarm.start(&session, &handle).await?;
+        faults.held().await?;
+        then(&session, &handle).await?;
+        faults.hold(false);
+        wait_until(
+            || match handle.stats().finished {
+                true => Ok(()),
+                false => bail!("the peer is lost"),
+            },
+            Duration::from_secs(20),
+        )
+        .await?;
+        let live = handle.live().context("live")?;
+        let filter = serde_json::from_str(r#"{"state":"all"}"#)?;
+        for peer in live.per_peer_stats_snapshot(filter).peers.values() {
+            assert_eq!(peer.counters.errors, 0, "its new connection was cut");
+        }
+        session.stop().await;
+        Ok(())
+    })
+    .await
+    .context("test timed out")?
+}
+
+// Selected first: the peer is connected still, and stays so.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_peer_is_kept_if_more_is_selected_before_it_is_let_go_of() -> anyhow::Result<()> {
+    select_more_as_it_finishes(1, async |session, handle| {
+        session.update_only_files(handle, &[0, 1].into()).await?;
+        let live = handle.live().context("live")?;
+        live.disconnect_all_peers_that_have_full_torrent();
+        Ok(())
+    })
+    .await
+}
+
+// Let go of first: the peer is queued again, for as long as its old connection has the only place.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_peer_queued_again_outlives_its_old_connection() -> anyhow::Result<()> {
+    select_more_as_it_finishes(1, async |session, handle| {
+        let live = handle.live().context("live")?;
+        live.disconnect_all_peers_that_have_full_torrent();
+        session.update_only_files(handle, &[0, 1].into()).await?;
+        Ok(())
+    })
+    .await
+}
+
+// The same, with its new connection made before the old one has ended.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_peer_connected_again_outlives_its_old_connection() -> anyhow::Result<()> {
+    select_more_as_it_finishes(2, async |session, handle| {
+        let live = handle.live().context("live")?;
+        live.disconnect_all_peers_that_have_full_torrent();
+        session.update_only_files(handle, &[0, 1].into()).await?;
+        wait_until(
+            || match live.stats_snapshot().peer_stats.live {
+                1 => Ok(()),
+                _ => bail!("not connected again"),
+            },
+            Duration::from_secs(20),
+        )
+        .await
+    })
+    .await
 }
