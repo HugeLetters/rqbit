@@ -1,7 +1,7 @@
 use std::{
     fs::{File, OpenOptions},
     io::{ErrorKind, Read, Write},
-    os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -16,6 +16,7 @@ use crate::{
     SessionPersistenceConfig, create_torrent,
     spawn_utils::BlockingSpawner,
     tests::test_util::{create_new_file_with_random_content, setup_test_logging, wait_until},
+    torrent_state::ManagedTorrentState,
 };
 
 const PIECE: usize = 16 * 1024;
@@ -38,18 +39,6 @@ impl HeldSave {
             while filling.write(&vec![0; chunk]).is_ok() {}
         }
         Ok(Self { tmp, fifo })
-    }
-
-    // Whether the save has it open.
-    fn begun(&self) -> bool {
-        let mut fd = libc::pollfd {
-            fd: self.fifo.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: one valid pollfd, and no wait.
-        let polled = unsafe { libc::poll(&mut fd, 1, 0) };
-        polled >= 0 && fd.revents & libc::POLLHUP == 0
     }
 
     // Lets the save go on: it renames the regular file put in the FIFO's place.
@@ -116,10 +105,13 @@ async fn saving(dir: &Path) -> anyhow::Result<(Arc<Session>, Arc<ManagedTorrent>
         .await?
         .into_handle()
         .context("into_handle()")?;
+    // Told by the check: on macOS, poll() doesn't tell whether a FIFO that holds data has a writer.
     wait_until(
-        || match held.begun() {
-            true => Ok(()),
-            false => anyhow::bail!("the check hasn't begun its save"),
+        || {
+            handle.with_state(|s| match s {
+                ManagedTorrentState::Initializing(init) if init.has_begun_saving() => Ok(()),
+                s => anyhow::bail!("the check hasn't begun its save ({})", s.name()),
+            })
         },
         Duration::from_secs(20),
     )

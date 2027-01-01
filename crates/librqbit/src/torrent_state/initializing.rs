@@ -71,6 +71,11 @@ impl TorrentStateInitializing {
         self.stop.saved().await;
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_begun_saving(&self) -> bool {
+        self.stop.has_begun()
+    }
+
     pub(crate) fn clear_pause_request(&self) {
         self.stop.withdraw();
     }

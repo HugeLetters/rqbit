@@ -11,6 +11,9 @@ pub struct CheckStop {
     asked: AtomicBool,
     // Held from the question whether it was asked until the change is made.
     saving: tokio::sync::Mutex<()>,
+    // A change was let begin.
+    #[cfg(test)]
+    begun: AtomicBool,
 }
 
 impl CheckStop {
@@ -46,7 +49,14 @@ impl CheckStop {
         if self.is_asked() {
             bail!("initial check paused");
         }
+        #[cfg(test)]
+        self.begun.store(true, Ordering::Relaxed);
         change()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_begun(&self) -> bool {
+        self.begun.load(Ordering::Relaxed)
     }
 }
 
